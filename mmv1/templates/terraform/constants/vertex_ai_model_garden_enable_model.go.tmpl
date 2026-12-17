@@ -1,0 +1,507 @@
+{{/*
+	The license inside this block applies to this file
+	Copyright 2026 Google Inc.
+	Licensed under the Apache License, Version 2.0 (the "License");
+	you may not use this file except in compliance with the License.
+	You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+	Unless required by applicable law or agreed to in writing, software
+	distributed under the License is distributed on an "AS IS" BASIS,
+	WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+	See the License for the specific language governing permissions and
+	limitations under the License.
+*/ -}}
+{{- if not (contains $.ProductMetadata.Compiler "terraformgoogleconversion") }}
+import "errors"
+
+// vertexAIModelGardenEnableModelPrerequisites names what a project and the
+// caller need before EnableModel can succeed for a partner model.
+const vertexAIModelGardenEnableModelPrerequisites = "For partner models, accept the model's terms for this project on the model's Model Garden page in the Google Cloud console, or have an agreement, such as a Private Offer, that covers the project. The caller needs the aiplatform.endpoints.create permission."
+
+// vertexAIModelGardenEnableModelNoEntitlementReason is the google.rpc.ErrorInfo
+// reason EnableModel returns when the project has no Marketplace entitlement
+// for the model.
+const vertexAIModelGardenEnableModelNoEntitlementReason = "PUBLISHER_MODEL_NO_ENTITLEMENT"
+
+// vertexAIModelGardenEnableModelNotFoundReason is the google.rpc.ErrorInfo
+// reason a regional host returns when the region does not serve the model.
+const vertexAIModelGardenEnableModelNotFoundReason = "PUBLISHER_MODEL_NOT_FOUND"
+
+// vertexAIModelGardenEnableModelErrorDomain is the google.rpc.ErrorInfo domain
+// of Vertex AI errors.
+const vertexAIModelGardenEnableModelErrorDomain = "aiplatform.googleapis.com"
+
+// vertexAIModelGardenEnableModelDataSharingHint explains the
+// ENABLEMENT_STATE_FAILED answer, which carries no reason.
+const vertexAIModelGardenEnableModelDataSharingHint = "Some models may also need the publisher data sharing setting, see google_vertex_ai_publisher_model_config."
+
+// vertexAIModelGardenEnableModelRegionRegexp matches a regional location id
+// such as us-east5. It does not match global or multi-region locations such
+// as us and eu. Keep it equal to the validation regex of region and regions.
+var vertexAIModelGardenEnableModelRegionRegexp = regexp.MustCompile(`^[a-z]+-[a-z]+[0-9]+$`)
+
+// vertexAIModelGardenEnableModelMaxLocationPages limits the pages read from
+// the location list.
+const vertexAIModelGardenEnableModelMaxLocationPages = 100
+
+// vertexAIModelGardenEnableModelRegionCallTimeout bounds the retries of one
+// regional call, so that one region that keeps answering 429 or 5xx does not
+// use up the create timeout of the other regions. The cap stops further
+// retries; a request already in flight is not cut; its answer counts if it
+// arrives within the SDK's 30 s grace period.
+const vertexAIModelGardenEnableModelRegionCallTimeout = 2 * time.Minute
+
+// vertexAIModelGardenEnableModelErrorInfoType is the @type of a
+// google.rpc.ErrorInfo error detail.
+const vertexAIModelGardenEnableModelErrorInfoType = "type.googleapis.com/google.rpc.ErrorInfo"
+
+// Classes of a per-region EnableModel answer.
+const (
+	vertexAIModelGardenEnableModelEnabled       = "enabled"
+	vertexAIModelGardenEnableModelNotServed     = "not_served"
+	vertexAIModelGardenEnableModelNoEntitlement = "no_entitlement"
+	vertexAIModelGardenEnableModelFailedState   = "failed_state"
+	vertexAIModelGardenEnableModelNotCalled     = "not_called"
+	vertexAIModelGardenEnableModelError         = "error"
+)
+
+// errVertexAIModelGardenEnableModelNotCalled marks a regional call that was
+// not sent because the create timeout was reached.
+var errVertexAIModelGardenEnableModelNotCalled = errors.New("not called: the create timeout was reached")
+
+// vertexAIModelGardenEnableModelRegionResult is the outcome of EnableModel in
+// one region.
+type vertexAIModelGardenEnableModelRegionResult struct {
+	Region string
+	Class  string
+	Detail string
+}
+
+// vertexAIModelGardenEnableModelErrorInfo returns the HTTP code and the
+// google.rpc.ErrorInfo reason and domain of an API error. reason and domain
+// are empty unless the error holds exactly one ErrorInfo. isAPIError is false
+// when err is not a *googleapi.Error.
+func vertexAIModelGardenEnableModelErrorInfo(err error) (code int, reason, domain string, isAPIError bool) {
+	var gerr *googleapi.Error
+	if !errors.As(err, &gerr) || gerr == nil {
+		return 0, "", "", false
+	}
+	details := gerr.Details
+	// Fall back to the raw body when the details could not be parsed.
+	if len(details) == 0 && gerr.Body != "" {
+		var body struct {
+			Error struct {
+				Details []interface{} `json:"details"`
+			} `json:"error"`
+		}
+		if json.Unmarshal([]byte(gerr.Body), &body) == nil {
+			details = body.Error.Details
+		}
+	}
+	count := 0
+	for _, detail := range details {
+		data, ok := detail.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if dType, ok := data["@type"].(string); !ok || dType != vertexAIModelGardenEnableModelErrorInfoType {
+			continue
+		}
+		count++
+		reason, _ = data["reason"].(string)
+		domain, _ = data["domain"].(string)
+	}
+	if count != 1 {
+		reason, domain = "", ""
+	}
+	return gerr.Code, reason, domain, true
+}
+
+// vertexAIModelGardenEnableModelCreateError adds an explanation to an
+// EnableModel error caused by a missing Marketplace entitlement. Any other
+// error is returned unchanged.
+func vertexAIModelGardenEnableModelCreateError(err error, publisherModelName string) error {
+	if _, reason, _, ok := vertexAIModelGardenEnableModelErrorInfo(err); !ok || reason != vertexAIModelGardenEnableModelNoEntitlementReason {
+		return err
+	}
+	return fmt.Errorf("%w\n\nThe project has no Marketplace entitlement for %q. %s", err, publisherModelName, vertexAIModelGardenEnableModelPrerequisites)
+}
+
+// vertexAIModelGardenEnableModelClassify sorts the answer of EnableModel in
+// one region (res and err as returned by transport_tpg.SendRequest) into a
+// class.
+func vertexAIModelGardenEnableModelClassify(region string, res map[string]interface{}, err error) vertexAIModelGardenEnableModelRegionResult {
+	result := vertexAIModelGardenEnableModelRegionResult{Region: region}
+	if errors.Is(err, errVertexAIModelGardenEnableModelNotCalled) {
+		result.Class = vertexAIModelGardenEnableModelNotCalled
+		result.Detail = err.Error()
+		return result
+	}
+	if err != nil {
+		code, reason, domain, isAPIError := vertexAIModelGardenEnableModelErrorInfo(err)
+		switch {
+		case isAPIError && code == 404 && reason == vertexAIModelGardenEnableModelNotFoundReason && domain == vertexAIModelGardenEnableModelErrorDomain:
+			result.Class = vertexAIModelGardenEnableModelNotServed
+			result.Detail = vertexAIModelGardenEnableModelNotFoundReason + ": the region does not serve the model"
+		case isAPIError && reason == vertexAIModelGardenEnableModelNoEntitlementReason:
+			result.Class = vertexAIModelGardenEnableModelNoEntitlement
+			result.Detail = vertexAIModelGardenEnableModelNoEntitlementReason + ": the project has no Marketplace entitlement for the model"
+		case isAPIError:
+			var gerr *googleapi.Error
+			errors.As(err, &gerr)
+			result.Class = vertexAIModelGardenEnableModelError
+			result.Detail = fmt.Sprintf("HTTP %d", code)
+			if reason != "" {
+				result.Detail += " " + reason
+			}
+			if gerr.Message != "" {
+				result.Detail += ": " + gerr.Message
+			}
+		default:
+			result.Class = vertexAIModelGardenEnableModelError
+			result.Detail = err.Error()
+		}
+		return result
+	}
+	// Unlike the single region mode, which keeps the released behaviour, the
+	// multi-region modes count only SUCCEEDED as enabled: a nil answer (HTTP
+	// 204 or a null body), an empty object and a 200 answer without a known
+	// enablementState are failures.
+	if res == nil {
+		result.Class = vertexAIModelGardenEnableModelError
+		result.Detail = "unexpected answer: no body (HTTP 204 or null)"
+		return result
+	}
+	if len(res) == 0 {
+		result.Class = vertexAIModelGardenEnableModelError
+		result.Detail = "unexpected answer: HTTP 200 with an empty body"
+		return result
+	}
+	switch state, _ := res["enablementState"].(string); state {
+	case "ENABLEMENT_STATE_SUCCEEDED":
+		result.Class = vertexAIModelGardenEnableModelEnabled
+		result.Detail = state
+	case "ENABLEMENT_STATE_FAILED":
+		result.Class = vertexAIModelGardenEnableModelFailedState
+		result.Detail = state + ": the API gave no reason"
+	default:
+		result.Class = vertexAIModelGardenEnableModelError
+		result.Detail = fmt.Sprintf("unexpected answer: HTTP 200 without a known enablementState (got %q)", state)
+	}
+	return result
+}
+
+// vertexAIModelGardenEnableModelAggregate turns the per-region results into
+// the sorted enabled and unserved region lists, or one error that lists every
+// failed region. With tolerateNotServed (all_regions) a region that does not
+// serve the model is recorded as unserved; without it (regions) that region
+// is a failure, because the user named it. Zero enabled regions is a
+// failure.
+func vertexAIModelGardenEnableModelAggregate(publisherModelName string, results []vertexAIModelGardenEnableModelRegionResult, tolerateNotServed bool) (enabled, unserved []string, err error) {
+	sorted := make([]vertexAIModelGardenEnableModelRegionResult, len(results))
+	copy(sorted, results)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Region < sorted[j].Region })
+
+	enabled, unserved = []string{}, []string{}
+	var failures []string
+	notCalled := 0
+	noEntitlement, failedState := false, false
+	for _, r := range sorted {
+		switch r.Class {
+		case vertexAIModelGardenEnableModelEnabled:
+			enabled = append(enabled, r.Region)
+			continue
+		case vertexAIModelGardenEnableModelNotServed:
+			if tolerateNotServed {
+				unserved = append(unserved, r.Region)
+				continue
+			}
+			failures = append(failures, fmt.Sprintf("  %s: %s. Remove the region from regions.", r.Region, r.Detail))
+			continue
+		case vertexAIModelGardenEnableModelNoEntitlement:
+			noEntitlement = true
+		case vertexAIModelGardenEnableModelFailedState:
+			failedState = true
+		case vertexAIModelGardenEnableModelNotCalled:
+			notCalled++
+		}
+		failures = append(failures, fmt.Sprintf("  %s: %s", r.Region, r.Detail))
+	}
+
+	if len(failures) > 0 {
+		var b strings.Builder
+		fmt.Fprintf(&b, "Error enabling Model Garden model %q: EnableModel failed in %d of %s", publisherModelName, len(failures)-notCalled, vertexAIModelGardenEnableModelRegionCount(len(sorted)))
+		if notCalled == 1 {
+			b.WriteString("; 1 region was not called because the create timeout was reached")
+		} else if notCalled > 1 {
+			fmt.Fprintf(&b, "; %d regions were not called because the create timeout was reached", notCalled)
+		}
+		fmt.Fprintf(&b, ":\n%s", strings.Join(failures, "\n"))
+		if len(enabled) > 0 {
+			fmt.Fprintf(&b, "\n\nThe API reported success in %s: %s.", vertexAIModelGardenEnableModelRegionCount(len(enabled)), strings.Join(enabled, ", "))
+		} else {
+			b.WriteString("\n\nThe API reported success in no region.")
+		}
+		b.WriteString(" Fix the cause and apply again.")
+		if noEntitlement {
+			fmt.Fprintf(&b, "\n\nThe project has no Marketplace entitlement for %q. %s", publisherModelName, vertexAIModelGardenEnableModelPrerequisites)
+		}
+		if failedState {
+			fmt.Fprintf(&b, "\n\nENABLEMENT_STATE_FAILED gives no reason. Make sure that the prerequisites of the model are met. %s", vertexAIModelGardenEnableModelDataSharingHint)
+		}
+		return nil, nil, errors.New(b.String())
+	}
+	if len(sorted) == 0 {
+		return nil, nil, fmt.Errorf("Error enabling Model Garden model %q: no region to enable the model in.", publisherModelName)
+	}
+	if len(enabled) == 0 {
+		return nil, nil, fmt.Errorf("Error enabling Model Garden model %q: no region enabled the model: %s tried, and each answered %s, so none of them serves the model. Check the model name, or set regions.", publisherModelName, vertexAIModelGardenEnableModelRegionCount(len(sorted)), vertexAIModelGardenEnableModelNotFoundReason)
+	}
+	return enabled, unserved, nil
+}
+
+// vertexAIModelGardenEnableModelRegionalLocations returns the regional
+// location ids (such as us-east5) from the locations array of a location list
+// page. global and multi-region locations (us, eu) are skipped.
+func vertexAIModelGardenEnableModelRegionalLocations(locations []interface{}) []string {
+	var regions []string
+	for _, raw := range locations {
+		loc, ok := raw.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		id, _ := loc["locationId"].(string)
+		if vertexAIModelGardenEnableModelRegionRegexp.MatchString(id) {
+			regions = append(regions, id)
+		}
+	}
+	return regions
+}
+
+// vertexAIModelGardenEnableModelListRegions reads every page of the location
+// list through getPage (which receives the page token, empty for the first
+// page) and returns the sorted regional location ids without duplicates.
+func vertexAIModelGardenEnableModelListRegions(getPage func(pageToken string) (map[string]interface{}, error)) ([]string, error) {
+	seen := map[string]bool{}
+	pageToken := ""
+	for page := 0; ; page++ {
+		if page >= vertexAIModelGardenEnableModelMaxLocationPages {
+			return nil, fmt.Errorf("the location list has more than %d pages", vertexAIModelGardenEnableModelMaxLocationPages)
+		}
+		res, err := getPage(pageToken)
+		if err != nil {
+			return nil, err
+		}
+		locations, _ := res["locations"].([]interface{})
+		for _, region := range vertexAIModelGardenEnableModelRegionalLocations(locations) {
+			seen[region] = true
+		}
+		next, _ := res["nextPageToken"].(string)
+		if next == "" {
+			break
+		}
+		if next == pageToken {
+			return nil, fmt.Errorf("the location list repeated the page token %q", next)
+		}
+		pageToken = next
+	}
+	regions := make([]string, 0, len(seen))
+	for region := range seen {
+		regions = append(regions, region)
+	}
+	sort.Strings(regions)
+	if len(regions) == 0 {
+		return nil, fmt.Errorf("the location list holds no regional location")
+	}
+	return regions, nil
+}
+
+// vertexAIModelGardenEnableModelBaseUrls derives the regional base URL
+// template and the global base URL from the Vertex AI base URL, for example
+// https://{{"{{"}}region{{"}}"}}-aiplatform.googleapis.com/v1beta1/. The host must start
+// with the region placeholder. The location list is read from the global
+// host; EnableModel is never sent there, because the global host was observed
+// to report success without enabling the model.
+func vertexAIModelGardenEnableModelBaseUrls(basePath string) (regional, global string, err error) {
+	const placeholder = "{{"{{"}}region{{"}}"}}-"
+	scheme, rest, ok := strings.Cut(basePath, "://")
+	if !ok || !strings.HasPrefix(rest, placeholder) || len(rest) == len(placeholder) {
+		return "", "", fmt.Errorf("the host of the Vertex AI endpoint %q does not start with %s, so the provider cannot address each region. Use region, or the default Vertex AI endpoint", basePath, placeholder)
+	}
+	return basePath, scheme + "://" + strings.TrimPrefix(rest, placeholder), nil
+}
+
+// vertexAIModelGardenEnableModelNow returns the current time for the deadline
+// of the multi-region create. Unit tests replace it to move the clock
+// without waiting.
+var vertexAIModelGardenEnableModelNow = time.Now
+
+// vertexAIModelGardenEnableModelDeadline returns the deadline of the
+// multi-region create. A create timeout of zero or less means the default
+// request timeout, as transport_tpg.SendRequest does in the single region
+// mode.
+func vertexAIModelGardenEnableModelDeadline(now time.Time, createTimeout time.Duration) time.Time {
+	if createTimeout <= 0 {
+		createTimeout = transport_tpg.DefaultRequestTimeout
+	}
+	return now.Add(createTimeout)
+}
+
+// vertexAIModelGardenEnableModelRegionCount returns "1 region" or "N regions".
+func vertexAIModelGardenEnableModelRegionCount(n int) string {
+	if n == 1 {
+		return "1 region"
+	}
+	return fmt.Sprintf("%d regions", n)
+}
+
+// vertexAIModelGardenEnableModelCallTimeout returns the timeout of the next
+// regional call: the time left until deadline, at most callCap. A callCap of
+// zero or less means no cap. ok is false when no time is left.
+func vertexAIModelGardenEnableModelCallTimeout(now, deadline time.Time, callCap time.Duration) (timeout time.Duration, ok bool) {
+	remaining := deadline.Sub(now)
+	if remaining <= 0 {
+		return 0, false
+	}
+	if callCap > 0 && remaining > callCap {
+		return callCap, true
+	}
+	return remaining, true
+}
+
+// vertexAIModelGardenEnableModelCheckOneMode fails when more than one of
+// region, regions and all_regions = true is set. At plan time the schema
+// conflict of region and regions and vertexAIModelGardenEnableModelModeDiff
+// catch this for known values; the create checks it again for values that
+// were unknown at plan time.
+func vertexAIModelGardenEnableModelCheckOneMode(regionSet, regionsSet, allRegionsSet bool) error {
+	var set []string
+	if regionSet {
+		set = append(set, "region")
+	}
+	if regionsSet {
+		set = append(set, "regions")
+	}
+	if allRegionsSet {
+		set = append(set, "all_regions")
+	}
+	if len(set) > 1 {
+		return fmt.Errorf("only one of region, regions and all_regions = true can be set, but %s are set", strings.Join(set, " and "))
+	}
+	return nil
+}
+
+// vertexAIModelGardenEnableModelModeDiff refuses all_regions = true together
+// with region or regions at plan time. all_regions = false counts as unset,
+// so the schema cannot express this with ConflictsWith. Unknown values are
+// left to the create.
+func vertexAIModelGardenEnableModelModeDiff(_ context.Context, diff *schema.ResourceDiff, _ interface{}) error {
+	rc := diff.GetRawConfig()
+	if rc.IsNull() || !rc.IsKnown() || !rc.Type().IsObjectType() {
+		return nil
+	}
+	set := func(name string) bool {
+		if !rc.Type().HasAttribute(name) {
+			return false
+		}
+		v := rc.GetAttr(name)
+		return v.IsKnown() && !v.IsNull()
+	}
+	if !set("all_regions") {
+		return nil
+	}
+	if allRegions := rc.GetAttr("all_regions"); !allRegions.IsKnown() || allRegions.False() {
+		return nil
+	}
+	return vertexAIModelGardenEnableModelCheckOneMode(set("region"), set("regions"), true)
+}
+
+// vertexAIModelGardenEnableModelModesSet reports which of region, regions and
+// all_regions = true the create sees.
+func vertexAIModelGardenEnableModelModesSet(d *schema.ResourceData) (regionSet, regionsSet, allRegionsSet bool) {
+	allRegionsSet, regionsSet = vertexAIModelGardenEnableModelMultiRegionMode(d)
+	regionSet = d.Get("region").(string) != ""
+	return regionSet, regionsSet, allRegionsSet
+}
+
+// vertexAIModelGardenEnableModelMultiRegionMode reports whether the regions or
+// the all_regions mode is selected.
+func vertexAIModelGardenEnableModelMultiRegionMode(d *schema.ResourceData) (allRegions, explicitRegions bool) {
+	allRegions = d.Get("all_regions").(bool)
+	if v, ok := d.GetOk("regions"); ok && v.(*schema.Set).Len() > 0 {
+		explicitRegions = true
+	}
+	return allRegions, explicitRegions
+}
+
+// vertexAIModelGardenEnableModelCreateInRegions runs the regions and the
+// all_regions mode: it resolves the region list, calls EnableModel on each
+// regional host in turn through the provider's normal request path, and
+// aggregates the answers.
+func vertexAIModelGardenEnableModelCreateInRegions(d *schema.ResourceData, config *transport_tpg.Config, userAgent, project, billingProject string, allRegions bool, deadline time.Time, callCap time.Duration) (enabled, unserved []string, err error) {
+	publisherModelName := d.Get("publisher_model_name").(string)
+	regionalBase, globalBase, err := vertexAIModelGardenEnableModelBaseUrls(transport_tpg.BaseUrl(Product, config))
+	if err != nil {
+		return nil, nil, err
+	}
+
+	send := func(method, rawURL string, body map[string]interface{}) (map[string]interface{}, error) {
+		timeout, ok := vertexAIModelGardenEnableModelCallTimeout(vertexAIModelGardenEnableModelNow(), deadline, callCap)
+		if !ok {
+			return nil, errVertexAIModelGardenEnableModelNotCalled
+		}
+		return transport_tpg.SendRequest(transport_tpg.SendRequestOptions{
+			Config:    config,
+			Method:    method,
+			Project:   billingProject,
+			RawURL:    rawURL,
+			UserAgent: userAgent,
+			Body:      body,
+			Timeout:   timeout,
+			Headers:   make(http.Header),
+		})
+	}
+
+	var regions []string
+	if allRegions {
+		listURL := globalBase + "projects/" + project + "/locations"
+		regions, err = vertexAIModelGardenEnableModelListRegions(func(pageToken string) (map[string]interface{}, error) {
+			pageURL := listURL
+			if pageToken != "" {
+				var err error
+				pageURL, err = transport_tpg.AddQueryParams(listURL, map[string]string{"pageToken": pageToken})
+				if err != nil {
+					return nil, err
+				}
+			}
+			return send("GET", pageURL, nil)
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("Error enabling Model Garden model %q with all_regions: listing the Vertex AI locations of project %q failed: %w\n\nListing needs the aiplatform.locations.list permission and a quota project that can be billed. If the location list is not available, set regions to the list of regions explicitly instead of all_regions.", publisherModelName, project, err)
+		}
+		log.Printf("[DEBUG] EnableModel for %q: %d regional locations: %s", publisherModelName, len(regions), strings.Join(regions, ", "))
+	} else {
+		for _, region := range d.Get("regions").(*schema.Set).List() {
+			regions = append(regions, region.(string))
+		}
+		sort.Strings(regions)
+	}
+
+	// Check every region again before a URL is built from it, whatever its
+	// source (the schema validation or the location list filter).
+	for _, region := range regions {
+		if !vertexAIModelGardenEnableModelRegionRegexp.MatchString(region) {
+			return nil, nil, fmt.Errorf("Error enabling Model Garden model %q: %q is not a regional location id such as us-east5", publisherModelName, region)
+		}
+	}
+
+	results := make([]vertexAIModelGardenEnableModelRegionResult, 0, len(regions))
+	for _, region := range regions {
+		enableURL := strings.ReplaceAll(regionalBase, "{{"{{"}}region{{"}}"}}", region) + "projects/" + project + "/" + publisherModelName + ":enableModel"
+		res, err := send("POST", enableURL, map[string]interface{}{})
+		result := vertexAIModelGardenEnableModelClassify(region, res, err)
+		log.Printf("[DEBUG] EnableModel for %q in %s: %s (%s)", publisherModelName, region, result.Class, result.Detail)
+		results = append(results, result)
+	}
+	return vertexAIModelGardenEnableModelAggregate(publisherModelName, results, allRegions)
+}
+{{- end }}

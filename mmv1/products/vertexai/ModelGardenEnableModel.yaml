@@ -24,6 +24,40 @@ description: |
   ~> **Note:** The underlying API does not provide a way to disable a model
   once it has been enabled, so destroying this resource only removes it from
   Terraform state and does not affect the project's enablement status.
+
+  ~> **Note:** For partner models, such as `publishers/anthropic/models/*`,
+  the project needs a Marketplace entitlement for the model before it can be
+  enabled: accept the model's terms for the project on the model's Model
+  Garden page in the Google Cloud console, or have an agreement, such as a
+  Private Offer, that covers the project. The caller needs the
+  `aiplatform.endpoints.create` permission. The provider cannot read the
+  enablement back, so this resource has no drift detection and no import.
+
+  ~> **Note:** Enablement is per region. A successful response does not
+  prove that the model is usable: the API can report
+  `ENABLEMENT_STATE_SUCCEEDED` without enabling the model. The global
+  endpoint of a partner model was observed to fail intermittently while the
+  model was enabled in one region only. Enabling every region that serves
+  the model is the cautious choice.
+
+  The resource has three modes. Set at most one of `region`, `regions` and
+  `all_regions = true`; setting more than one is an error.
+  `all_regions = false` counts as unset:
+
+  * Single region (default): enables the model in `region`, or in the
+    provider region when `region` is not set.
+  * `regions`: enables the model in each listed region.
+  * `all_regions`: lists the Vertex AI locations of the project and enables
+    the model in each regional location that serves it. Use `all_regions`
+    when you call the model through the global endpoint.
+
+  In the `regions` and `all_regions` modes the provider calls each regional
+  endpoint, tries every region even after a failure, and then fails the
+  create once with a list of the failed regions and their reasons. Applying
+  again calls every region again. The create timeout (20 minutes by default)
+  covers all regions together; regions not reached in time are reported as
+  not called. `all_regions` uses the location list at create time: regions
+  that Google adds later are not enabled, and no plan shows it.
 references:
   guides:
     Use models in Model Garden: https://cloud.google.com/vertex-ai/generative-ai/docs/model-garden/use-models
@@ -46,8 +80,22 @@ exclude_delete: true
 # EnableModel is a synchronous action-only method with no Read, Delete, or
 # Import support, so the lifecycle is create-only.
 exclude_read: true
+# Version 1 adds enabled_regions and unserved_regions. The upgrader fills them
+# in state written by earlier provider versions, so that plan stays clean.
+schema_version: 1
+state_upgraders: true
+# all_regions = false counts as unset, so ConflictsWith cannot express the
+# conflict of all_regions = true with region or regions.
+custom_diff:
+  - vertexAIModelGardenEnableModelModeDiff
 custom_code:
-  post_create: templates/terraform/post_create/resource_vertexai_model_garden_enable_model.go.tmpl
+  constants: templates/terraform/constants/vertex_ai_model_garden_enable_model.go.tmpl
+  # custom_create, because the generated create resolves the regional URL
+  # before any pre_create hook runs, so it fails without a region, and it
+  # makes exactly one call. The regions and all_regions modes need several
+  # regional calls and no region.
+  custom_create: templates/terraform/custom_create/vertex_ai_model_garden_enable_model.go.tmpl
+  post_create_request_failure: templates/terraform/post_create_request_failure/vertex_ai_model_garden_enable_model.go.tmpl
 samples:
   - name: vertex_ai_model_garden_enable_model_basic
     min_version: beta
@@ -60,7 +108,122 @@ samples:
         min_version: beta
         resource_id_vars:
           publisher_model_name: publishers/google/models/paligemma@paligemma-224-float32
+  - name: vertex_ai_model_garden_enable_model_partner
+    min_version: beta
+    primary_resource_id: enable
+    # Not tested: CI projects are not expected to have a Marketplace
+    # entitlement for partner models, so EnableModel would return
+    # PUBLISHER_MODEL_NO_ENTITLEMENT.
+    exclude_test: true
+    steps:
+      - name: vertex_ai_model_garden_enable_model_partner
+        min_version: beta
+        resource_id_vars:
+          publisher_model_name: publishers/anthropic/models/claude-haiku-4-5
+  - name: vertex_ai_model_garden_enable_model_all_regions
+    min_version: beta
+    primary_resource_id: enable
+    # Not tested: CI projects are not expected to have a Marketplace
+    # entitlement for partner models, so EnableModel would return
+    # PUBLISHER_MODEL_NO_ENTITLEMENT.
+    exclude_test: true
+    steps:
+      - name: vertex_ai_model_garden_enable_model_all_regions
+        min_version: beta
+        resource_id_vars:
+          publisher_model_name: publishers/anthropic/models/claude-haiku-4-5
 parameters:
+  - name: region
+    type: String
+    description: |-
+      The region to enable the model in, for example `us-east5`. If none of
+      `region`, `regions` and `all_regions` is set, the provider region is
+      used. Enablement is per region: in this mode one resource enables the
+      model in one region only. To enable more regions, use `regions` or
+      `all_regions`. This argument does not accept `global`, because the
+      global host was observed to report success without enabling the model.
+      Without `region`, the provider region is called, also `global`, but it
+      is recorded here only when it is a regional location id such as
+      `us-east5`. With a custom Vertex AI
+      endpoint that has no `{{region}}` placeholder, setting this argument is
+      an error. Empty in the `regions` and `all_regions` modes. Conflicts
+      with `regions` and `all_regions = true`.
+    min_version: beta
+    url_param_only: true
+    ignore_read: true
+    default_from_api: true
+    validation:
+      regex: '^[a-z]+-[a-z]+[0-9]+$'
+    conflicts:
+      - regions
+  - name: regions
+    type: Array
+    is_set: true
+    description: |-
+      The regions to enable the model in, for example
+      `["us-east5", "europe-west1"]`. Use it when the caller cannot list the
+      Vertex AI locations of the project, or to enable a subset of regions.
+      Every listed region must serve the model: a region that answers
+      `PUBLISHER_MODEL_NOT_FOUND` fails the create. This argument does not
+      accept `global`. Conflicts with `region` and `all_regions = true`.
+    min_version: beta
+    url_param_only: true
+    ignore_read: true
+    min_size: 1
+    item_type:
+      type: String
+    item_validation:
+      regex: '^[a-z]+-[a-z]+[0-9]+$'
+    conflicts:
+      - region
+  - name: allRegions
+    type: Boolean
+    description: |-
+      If true, enable the model in every region that serves it. `false` is
+      the same as unset. The provider lists the Vertex AI locations of the
+      project, keeps the regional ones (it skips `global` and multi-region
+      locations such as `us` and `eu`), and calls EnableModel in each of
+      them. A region that answers
+      `PUBLISHER_MODEL_NOT_FOUND` does not serve the model and is recorded in
+      `unserved_regions`. Listing the locations needs the
+      `aiplatform.locations.list` permission; if the list call fails, set
+      `regions` instead. The location list is read at create time, so
+      regions that Google adds later are not enabled and no plan shows it.
+      `all_regions = true` conflicts with `region` and `regions`.
+    min_version: beta
+    url_param_only: true
+    ignore_read: true
+  - name: enabledRegions
+    type: Array
+    description: |-
+      Output only. The regions that the provider recorded as enabled, sorted.
+      In the `regions` and `all_regions` modes: the regions that answered
+      `ENABLEMENT_STATE_SUCCEEDED`. In the single region mode: the called
+      region, also when the answer had no `enablementState`; it is empty when
+      a custom Vertex AI endpoint without a `{{region}}` placeholder was used,
+      because the provider cannot tell which region that host serves, and
+      when the provider region is not a regional location id, such as
+      `global`. For a resource created by an earlier provider version it
+      holds the region of `publisher_endpoint`, and it is empty when the API
+      returned no endpoint.
+    min_version: beta
+    output: true
+    url_param_only: true
+    ignore_read: true
+    item_type:
+      type: String
+  - name: unservedRegions
+    type: Array
+    description: |-
+      Output only. The regions that answered `PUBLISHER_MODEL_NOT_FOUND`
+      because they do not serve the model, sorted. Only filled in the
+      `all_regions` mode.
+    min_version: beta
+    output: true
+    url_param_only: true
+    ignore_read: true
+    item_type:
+      type: String
   - name: publisherModelName
     type: String
     description: |-
@@ -79,11 +242,14 @@ properties:
       Output only. The publisher endpoint that the project is enabled for.
       Format:
       `projects/{project}/locations/{location}/publishers/{publisher}/models/{publisher_model}`.
+      Only set in the single region mode; see `enabled_regions` for the
+      other modes.
     min_version: beta
     output: true
   - name: enablementState
     type: String
     description: |
-      Output only. The result of the model enablement.
+      Output only. The result of the model enablement. Only set in the single
+      region mode; see `enabled_regions` for the other modes.
     min_version: beta
     output: true

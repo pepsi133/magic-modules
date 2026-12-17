@@ -1,0 +1,84 @@
+{{/*
+	The license inside this block applies to this file
+	Copyright 2026 Google Inc.
+	Licensed under the Apache License, Version 2.0 (the "License");
+	you may not use this file except in compliance with the License.
+	You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+	Unless required by applicable law or agreed to in writing, software
+	distributed under the License is distributed on an "AS IS" BASIS,
+	WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+	See the License for the specific language governing permissions and
+	limitations under the License.
+*/ -}}
+// resourceVertexAIModelGardenEnableModelResourceV0 is the schema of the
+// released resource, before region, regions, all_regions, enabled_regions and
+// unserved_regions.
+func resourceVertexAIModelGardenEnableModelResourceV0() *schema.Resource {
+	return &schema.Resource{
+		Schema: map[string]*schema.Schema{
+			"publisher_model_name": {
+				Type:     schema.TypeString,
+				Required: true,
+				ForceNew: true,
+			},
+			"enablement_state": {
+				Type:     schema.TypeString,
+				Computed: true,
+			},
+			"publisher_endpoint": {
+				Type:     schema.TypeString,
+				Computed: true,
+			},
+			"project": {
+				Type:     schema.TypeString,
+				Optional: true,
+				Computed: true,
+				ForceNew: true,
+			},
+		},
+		UseJSONNumber: true,
+	}
+}
+
+// ResourceVertexAIModelGardenEnableModelUpgradeV0 fills region,
+// enabled_regions and unserved_regions in state written by the released
+// resource, only where a key is absent or null; it never overwrites a value.
+// Without the lists the plan would show them as unknown, and the resource
+// has no update. The released resource enabled one region, and the location
+// of publisher_endpoint was measured to equal the called region, so region
+// and enabled_regions are taken from it when it names a regional location.
+// Setting region to that same region later then plans no replacement.
+func ResourceVertexAIModelGardenEnableModelUpgradeV0(_ context.Context, rawState map[string]any, meta any) (map[string]any, error) {
+	log.Printf("[DEBUG] Attributes before migration: %#v", rawState)
+
+	region := vertexAIModelGardenEnableModelRegionFromEndpoint(rawState["publisher_endpoint"])
+	if v, ok := rawState["region"]; (!ok || v == nil) && region != "" {
+		rawState["region"] = region
+	}
+	if v, ok := rawState["enabled_regions"]; !ok || v == nil {
+		if region != "" {
+			rawState["enabled_regions"] = []any{region}
+		} else {
+			rawState["enabled_regions"] = []any{}
+		}
+	}
+	if v, ok := rawState["unserved_regions"]; !ok || v == nil {
+		rawState["unserved_regions"] = []any{}
+	}
+
+	log.Printf("[DEBUG] Attributes after migration: %#v", rawState)
+	return rawState, nil
+}
+
+// vertexAIModelGardenEnableModelRegionFromEndpoint returns the regional
+// location of a publisher endpoint
+// (projects/{project}/locations/{location}/publishers/...), or "" when the
+// value is not such an endpoint or the location is not a region.
+func vertexAIModelGardenEnableModelRegionFromEndpoint(v any) string {
+	endpoint, _ := v.(string)
+	parts := strings.Split(endpoint, "/")
+	if len(parts) >= 4 && parts[0] == "projects" && parts[2] == "locations" && vertexAIModelGardenEnableModelRegionRegexp.MatchString(parts[3]) {
+		return parts[3]
+	}
+	return ""
+}

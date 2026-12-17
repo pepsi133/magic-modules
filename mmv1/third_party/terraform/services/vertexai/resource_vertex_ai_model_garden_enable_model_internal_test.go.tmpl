@@ -1,0 +1,1560 @@
+// Copyright 2026 Google Inc.
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package vertexai
+{{- if ne $.TargetVersionName "ga" }}
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/go-cty/cty"
+	"github.com/hashicorp/go-cty/cty/msgpack"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov5"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
+	transport_tpg "github.com/hashicorp/terraform-provider-google/google/transport"
+	"google.golang.org/api/googleapi"
+)
+
+func TestVertexAIModelGardenEnableModelCreateError(t *testing.T) {
+	t.Parallel()
+
+	const model = "publishers/anthropic/models/claude-haiku-4-5"
+	noEntitlement := &googleapi.Error{
+		Code:    404,
+		Message: "No entitlements or entitlement candidates are present in CheckEntitlementsResponse: ",
+		Details: []interface{}{
+			map[string]interface{}{
+				"@type":  "type.googleapis.com/google.rpc.ErrorInfo",
+				"reason": "PUBLISHER_MODEL_NO_ENTITLEMENT",
+				"domain": "aiplatform.googleapis.com",
+			},
+		},
+	}
+
+	cases := map[string]struct {
+		err         error
+		wantExplain bool
+	}{
+		"404 with no-entitlement reason": {
+			err:         noEntitlement,
+			wantExplain: true,
+		},
+		"wrapped 404 with no-entitlement reason": {
+			err:         fmt.Errorf("wrapped: %w", noEntitlement),
+			wantExplain: true,
+		},
+		"404 without details, reason in body": {
+			err: &googleapi.Error{
+				Code: 404,
+				Body: `{"error":{"code":404,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"PUBLISHER_MODEL_NO_ENTITLEMENT"}]}}`,
+			},
+			wantExplain: true,
+		},
+		"404 with another reason": {
+			err: &googleapi.Error{
+				Code: 404,
+				Details: []interface{}{
+					map[string]interface{}{
+						"@type":  "type.googleapis.com/google.rpc.ErrorInfo",
+						"reason": "PUBLISHER_MODEL_NOT_FOUND",
+					},
+				},
+			},
+		},
+		"404 without details": {
+			err: &googleapi.Error{Code: 404, Message: "Not found"},
+		},
+		"non-googleapi error": {
+			err: errors.New("connection reset by peer"),
+		},
+	}
+	for name, tc := range cases {
+		got := vertexAIModelGardenEnableModelCreateError(tc.err, model)
+		if !tc.wantExplain {
+			if got != tc.err {
+				t.Errorf("%s: got %v, want the original error unchanged", name, got)
+			}
+			continue
+		}
+		if !errors.Is(got, tc.err) {
+			t.Errorf("%s: returned error does not wrap the original error", name)
+		}
+		for _, want := range []string{model, "Marketplace entitlement", "aiplatform.endpoints.create"} {
+			if !strings.Contains(got.Error(), want) {
+				t.Errorf("%s: error %q does not contain %q", name, got.Error(), want)
+			}
+		}
+	}
+}
+
+// vertexAIModelGardenEnableModelTestAPIError builds the error that
+// googleapi.CheckResponse returns for a Vertex AI error with one ErrorInfo.
+func vertexAIModelGardenEnableModelTestAPIError(code int, reason, domain, message string) error {
+	return &googleapi.Error{
+		Code:    code,
+		Message: message,
+		Details: []interface{}{
+			map[string]interface{}{
+				"@type":  "type.googleapis.com/google.rpc.ErrorInfo",
+				"reason": reason,
+				"domain": domain,
+			},
+			map[string]interface{}{
+				"@type":   "type.googleapis.com/google.rpc.LocalizedMessage",
+				"locale":  "en-US",
+				"message": message,
+			},
+		},
+	}
+}
+
+func TestVertexAIModelGardenEnableModelClassify(t *testing.T) {
+	t.Parallel()
+
+	const domain = "aiplatform.googleapis.com"
+	cases := map[string]struct {
+		res       map[string]interface{}
+		err       error
+		wantClass string
+		wantIn    string
+	}{
+		"200 SUCCEEDED": {
+			res:       map[string]interface{}{"enablementState": "ENABLEMENT_STATE_SUCCEEDED"},
+			wantClass: vertexAIModelGardenEnableModelEnabled,
+		},
+		"200 empty object": {
+			res:       map[string]interface{}{},
+			wantClass: vertexAIModelGardenEnableModelError,
+			wantIn:    "unexpected answer: HTTP 200 with an empty body",
+		},
+		"not called": {
+			err:       errVertexAIModelGardenEnableModelNotCalled,
+			wantClass: vertexAIModelGardenEnableModelNotCalled,
+			wantIn:    "not called: the create timeout was reached",
+		},
+		"204 or null body": {
+			res:       nil,
+			wantClass: vertexAIModelGardenEnableModelError,
+			wantIn:    "no body",
+		},
+		"200 FAILED": {
+			res:       map[string]interface{}{"enablementState": "ENABLEMENT_STATE_FAILED"},
+			wantClass: vertexAIModelGardenEnableModelFailedState,
+			wantIn:    "ENABLEMENT_STATE_FAILED",
+		},
+		"200 unknown state": {
+			res:       map[string]interface{}{"enablementState": "ENABLEMENT_STATE_UNSPECIFIED"},
+			wantClass: vertexAIModelGardenEnableModelError,
+			wantIn:    "ENABLEMENT_STATE_UNSPECIFIED",
+		},
+		"200 without state": {
+			res:       map[string]interface{}{"publisherEndpoint": "projects/p/locations/us-east5/publishers/anthropic/models/m"},
+			wantClass: vertexAIModelGardenEnableModelError,
+			wantIn:    "unexpected answer",
+		},
+		"404 PUBLISHER_MODEL_NOT_FOUND": {
+			err:       vertexAIModelGardenEnableModelTestAPIError(404, "PUBLISHER_MODEL_NOT_FOUND", domain, "Publisher model not found."),
+			wantClass: vertexAIModelGardenEnableModelNotServed,
+		},
+		"404 PUBLISHER_MODEL_NOT_FOUND only in body": {
+			err: &googleapi.Error{
+				Code: 404,
+				Body: `{"error":{"code":404,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"PUBLISHER_MODEL_NOT_FOUND","domain":"aiplatform.googleapis.com"}]}}`,
+			},
+			wantClass: vertexAIModelGardenEnableModelNotServed,
+		},
+		"wrapped 404 PUBLISHER_MODEL_NOT_FOUND": {
+			err:       fmt.Errorf("wrapped: %w", vertexAIModelGardenEnableModelTestAPIError(404, "PUBLISHER_MODEL_NOT_FOUND", domain, "Publisher model not found.")),
+			wantClass: vertexAIModelGardenEnableModelNotServed,
+		},
+		"404 PUBLISHER_MODEL_NOT_FOUND from another domain": {
+			err:       vertexAIModelGardenEnableModelTestAPIError(404, "PUBLISHER_MODEL_NOT_FOUND", "example.com", "Not found."),
+			wantClass: vertexAIModelGardenEnableModelError,
+			wantIn:    "HTTP 404 PUBLISHER_MODEL_NOT_FOUND",
+		},
+		"400 PUBLISHER_MODEL_NOT_FOUND": {
+			err:       vertexAIModelGardenEnableModelTestAPIError(400, "PUBLISHER_MODEL_NOT_FOUND", domain, "Bad request."),
+			wantClass: vertexAIModelGardenEnableModelError,
+		},
+		"404 with two ErrorInfo entries": {
+			err: &googleapi.Error{
+				Code: 404,
+				Details: []interface{}{
+					map[string]interface{}{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "PUBLISHER_MODEL_NOT_FOUND", "domain": domain},
+					map[string]interface{}{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "OTHER", "domain": domain},
+				},
+			},
+			wantClass: vertexAIModelGardenEnableModelError,
+		},
+		"404 with two ErrorInfo entries, PUBLISHER_MODEL_NOT_FOUND last": {
+			err: &googleapi.Error{
+				Code: 404,
+				Details: []interface{}{
+					map[string]interface{}{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "OTHER", "domain": domain},
+					map[string]interface{}{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "PUBLISHER_MODEL_NOT_FOUND", "domain": domain},
+				},
+			},
+			wantClass: vertexAIModelGardenEnableModelError,
+		},
+		"404 ErrorInfo with a non-standard @type": {
+			err: &googleapi.Error{
+				Code: 404,
+				Details: []interface{}{
+					map[string]interface{}{"@type": "example.com/google.rpc.ErrorInfo", "reason": "PUBLISHER_MODEL_NOT_FOUND", "domain": domain},
+				},
+			},
+			wantClass: vertexAIModelGardenEnableModelError,
+		},
+		"404 without details": {
+			err:       &googleapi.Error{Code: 404, Message: "Not found"},
+			wantClass: vertexAIModelGardenEnableModelError,
+			wantIn:    "HTTP 404: Not found",
+		},
+		"404 PUBLISHER_MODEL_NO_ENTITLEMENT": {
+			err:       vertexAIModelGardenEnableModelTestAPIError(404, "PUBLISHER_MODEL_NO_ENTITLEMENT", domain, "No entitlements."),
+			wantClass: vertexAIModelGardenEnableModelNoEntitlement,
+			wantIn:    "PUBLISHER_MODEL_NO_ENTITLEMENT",
+		},
+		"403 IAM_PERMISSION_DENIED": {
+			err:       vertexAIModelGardenEnableModelTestAPIError(403, "IAM_PERMISSION_DENIED", "iam.googleapis.com", "Permission 'aiplatform.endpoints.create' denied."),
+			wantClass: vertexAIModelGardenEnableModelError,
+			wantIn:    "HTTP 403 IAM_PERMISSION_DENIED: Permission 'aiplatform.endpoints.create' denied.",
+		},
+		"network error": {
+			err:       errors.New("connection reset by peer"),
+			wantClass: vertexAIModelGardenEnableModelError,
+			wantIn:    "connection reset by peer",
+		},
+	}
+	for name, tc := range cases {
+		got := vertexAIModelGardenEnableModelClassify("us-east5", tc.res, tc.err)
+		if got.Region != "us-east5" {
+			t.Errorf("%s: region %q, want us-east5", name, got.Region)
+		}
+		if got.Class != tc.wantClass {
+			t.Errorf("%s: class %q, want %q (detail %q)", name, got.Class, tc.wantClass, got.Detail)
+		}
+		if !strings.Contains(got.Detail, tc.wantIn) {
+			t.Errorf("%s: detail %q does not contain %q", name, got.Detail, tc.wantIn)
+		}
+	}
+}
+
+func TestVertexAIModelGardenEnableModelAggregate(t *testing.T) {
+	t.Parallel()
+
+	const model = "publishers/anthropic/models/claude-haiku-4-5"
+	r := func(region, class, detail string) vertexAIModelGardenEnableModelRegionResult {
+		return vertexAIModelGardenEnableModelRegionResult{Region: region, Class: class, Detail: detail}
+	}
+	enabled := vertexAIModelGardenEnableModelEnabled
+	notServed := vertexAIModelGardenEnableModelNotServed
+	notServedDetail := "PUBLISHER_MODEL_NOT_FOUND: the region does not serve the model"
+
+	cases := map[string]struct {
+		results           []vertexAIModelGardenEnableModelRegionResult
+		tolerateNotServed bool
+		wantEnabled       []string
+		wantUnserved      []string
+		wantErr           string
+		wantErrIn         []string
+		wantErrNotIn      []string
+	}{
+		"all enabled, sorted": {
+			results:      []vertexAIModelGardenEnableModelRegionResult{r("us-east5", enabled, ""), r("europe-west1", enabled, "")},
+			wantEnabled:  []string{"europe-west1", "us-east5"},
+			wantUnserved: []string{},
+		},
+		"all_regions tolerates unserved regions": {
+			results: []vertexAIModelGardenEnableModelRegionResult{
+				r("us-east5", enabled, ""), r("asia-east1", notServed, notServedDetail), r("africa-south1", notServed, notServedDetail),
+			},
+			tolerateNotServed: true,
+			wantEnabled:       []string{"us-east5"},
+			wantUnserved:      []string{"africa-south1", "asia-east1"},
+		},
+		"regions does not tolerate an unserved region": {
+			results: []vertexAIModelGardenEnableModelRegionResult{r("us-east5", enabled, ""), r("asia-east1", notServed, notServedDetail)},
+			wantErr: "Error enabling Model Garden model \"publishers/anthropic/models/claude-haiku-4-5\": EnableModel failed in 1 of 2 regions:\n" +
+				"  asia-east1: PUBLISHER_MODEL_NOT_FOUND: the region does not serve the model. Remove the region from regions.\n\n" +
+				"The API reported success in 1 region: us-east5. Fix the cause and apply again.",
+		},
+		"every failure is listed once, sorted by region": {
+			results: []vertexAIModelGardenEnableModelRegionResult{
+				r("us-east5", vertexAIModelGardenEnableModelError, "HTTP 403 IAM_PERMISSION_DENIED: denied"),
+				r("asia-northeast1", vertexAIModelGardenEnableModelNoEntitlement, "PUBLISHER_MODEL_NO_ENTITLEMENT: no entitlement"),
+				r("africa-south1", notServed, notServedDetail),
+				r("europe-west1", vertexAIModelGardenEnableModelFailedState, "ENABLEMENT_STATE_FAILED: the API gave no reason"),
+				r("europe-west4", enabled, ""),
+			},
+			tolerateNotServed: true,
+			wantErr: "Error enabling Model Garden model \"publishers/anthropic/models/claude-haiku-4-5\": EnableModel failed in 3 of 5 regions:\n" +
+				"  asia-northeast1: PUBLISHER_MODEL_NO_ENTITLEMENT: no entitlement\n" +
+				"  europe-west1: ENABLEMENT_STATE_FAILED: the API gave no reason\n" +
+				"  us-east5: HTTP 403 IAM_PERMISSION_DENIED: denied\n\n" +
+				"The API reported success in 1 region: europe-west4. Fix the cause and apply again.\n\n" +
+				"The project has no Marketplace entitlement for \"publishers/anthropic/models/claude-haiku-4-5\". " + vertexAIModelGardenEnableModelPrerequisites + "\n\n" +
+				"ENABLEMENT_STATE_FAILED gives no reason. Make sure that the prerequisites of the model are met. " + vertexAIModelGardenEnableModelDataSharingHint,
+		},
+		"regions not called are counted apart from failures": {
+			results: []vertexAIModelGardenEnableModelRegionResult{
+				r("us-east5", enabled, ""),
+				r("europe-west1", vertexAIModelGardenEnableModelError, "HTTP 500: internal"),
+				r("asia-east1", vertexAIModelGardenEnableModelNotCalled, "not called: the create timeout was reached"),
+				r("europe-west4", vertexAIModelGardenEnableModelNotCalled, "not called: the create timeout was reached"),
+			},
+			wantErr: "Error enabling Model Garden model \"publishers/anthropic/models/claude-haiku-4-5\": EnableModel failed in 1 of 4 regions; 2 regions were not called because the create timeout was reached:\n" +
+				"  asia-east1: not called: the create timeout was reached\n" +
+				"  europe-west1: HTTP 500: internal\n" +
+				"  europe-west4: not called: the create timeout was reached\n\n" +
+				"The API reported success in 1 region: us-east5. Fix the cause and apply again.",
+		},
+		"one region not called": {
+			results: []vertexAIModelGardenEnableModelRegionResult{
+				r("us-east5", enabled, ""),
+				r("europe-west1", vertexAIModelGardenEnableModelNotCalled, "not called: the create timeout was reached"),
+			},
+			wantErrIn: []string{"failed in 0 of 2 regions; 1 region was not called because the create timeout was reached:\n"},
+		},
+		"failures and no enabled region": {
+			results: []vertexAIModelGardenEnableModelRegionResult{
+				r("us-east5", vertexAIModelGardenEnableModelNoEntitlement, "PUBLISHER_MODEL_NO_ENTITLEMENT: no entitlement"),
+			},
+			tolerateNotServed: true,
+			wantErrIn:         []string{"failed in 1 of 1 region:", "reported success in no region", "aiplatform.endpoints.create", "Fix the cause and apply again."},
+			wantErrNotIn:      []string{"ENABLEMENT_STATE_FAILED gives no reason"},
+		},
+		"zero enabled: every region unserved": {
+			results:           []vertexAIModelGardenEnableModelRegionResult{r("us-east5", notServed, notServedDetail), r("asia-east1", notServed, notServedDetail)},
+			tolerateNotServed: true,
+			wantErrIn:         []string{"no region enabled the model: 2 regions tried, and each answered PUBLISHER_MODEL_NOT_FOUND"},
+		},
+		"zero enabled: the only region unserved": {
+			results:           []vertexAIModelGardenEnableModelRegionResult{r("us-east5", notServed, notServedDetail)},
+			tolerateNotServed: true,
+			wantErrIn:         []string{"no region enabled the model: 1 region tried, and each answered"},
+		},
+		"zero regions": {
+			results:           nil,
+			tolerateNotServed: true,
+			wantErrIn:         []string{"no region to enable the model in"},
+		},
+	}
+	for name, tc := range cases {
+		gotEnabled, gotUnserved, err := vertexAIModelGardenEnableModelAggregate(model, tc.results, tc.tolerateNotServed)
+		wantFail := tc.wantErr != "" || len(tc.wantErrIn) > 0
+		if !wantFail {
+			if err != nil {
+				t.Errorf("%s: unexpected error %v", name, err)
+				continue
+			}
+			if !reflect.DeepEqual(gotEnabled, tc.wantEnabled) || !reflect.DeepEqual(gotUnserved, tc.wantUnserved) {
+				t.Errorf("%s: got enabled %v unserved %v, want %v and %v", name, gotEnabled, gotUnserved, tc.wantEnabled, tc.wantUnserved)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%s: got no error, want one", name)
+			continue
+		}
+		if gotEnabled != nil || gotUnserved != nil {
+			t.Errorf("%s: got region lists %v and %v with an error", name, gotEnabled, gotUnserved)
+		}
+		if tc.wantErr != "" && err.Error() != tc.wantErr {
+			t.Errorf("%s: error text\n%s\nwant\n%s", name, err.Error(), tc.wantErr)
+		}
+		for _, want := range tc.wantErrIn {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: error %q does not contain %q", name, err.Error(), want)
+			}
+		}
+		for _, notWant := range tc.wantErrNotIn {
+			if strings.Contains(err.Error(), notWant) {
+				t.Errorf("%s: error %q contains %q", name, err.Error(), notWant)
+			}
+		}
+	}
+}
+
+func TestVertexAIModelGardenEnableModelRegionalLocations(t *testing.T) {
+	t.Parallel()
+
+	locations := []interface{}{
+		map[string]interface{}{"locationId": "global"},
+		map[string]interface{}{"locationId": "us"},
+		map[string]interface{}{"locationId": "eu"},
+		map[string]interface{}{"locationId": "us-east5"},
+		map[string]interface{}{"locationId": "northamerica-northeast1"},
+		map[string]interface{}{"locationId": "us-central1-a"},
+		map[string]interface{}{"locationId": "US-EAST5"},
+		map[string]interface{}{"name": "projects/p/locations/europe-west1"},
+		"not an object",
+	}
+	got := vertexAIModelGardenEnableModelRegionalLocations(locations)
+	want := []string{"us-east5", "northamerica-northeast1"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestVertexAIModelGardenEnableModelListRegions(t *testing.T) {
+	t.Parallel()
+
+	loc := func(ids ...string) []interface{} {
+		var l []interface{}
+		for _, id := range ids {
+			l = append(l, map[string]interface{}{"locationId": id})
+		}
+		return l
+	}
+
+	t.Run("pagination, filter and duplicates", func(t *testing.T) {
+		pages := map[string]map[string]interface{}{
+			"":   {"locations": loc("global", "us-east5", "asia-east1"), "nextPageToken": "p2"},
+			"p2": {"locations": loc("eu", "us-east5", "europe-west1"), "nextPageToken": "p3"},
+			"p3": {"locations": loc("africa-south1")},
+		}
+		var tokens []string
+		got, err := vertexAIModelGardenEnableModelListRegions(func(pageToken string) (map[string]interface{}, error) {
+			tokens = append(tokens, pageToken)
+			return pages[pageToken], nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error %v", err)
+		}
+		if want := []string{"", "p2", "p3"}; !reflect.DeepEqual(tokens, want) {
+			t.Errorf("page tokens %q, want %q", tokens, want)
+		}
+		if want := []string{"africa-south1", "asia-east1", "europe-west1", "us-east5"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("error on a later page", func(t *testing.T) {
+		denied := vertexAIModelGardenEnableModelTestAPIError(403, "IAM_PERMISSION_DENIED", "iam.googleapis.com", "denied")
+		_, err := vertexAIModelGardenEnableModelListRegions(func(pageToken string) (map[string]interface{}, error) {
+			if pageToken == "" {
+				return map[string]interface{}{"locations": loc("us-east5"), "nextPageToken": "p2"}, nil
+			}
+			return nil, denied
+		})
+		if !errors.Is(err, denied) {
+			t.Errorf("got %v, want the page error", err)
+		}
+	})
+
+	t.Run("no regional location", func(t *testing.T) {
+		_, err := vertexAIModelGardenEnableModelListRegions(func(string) (map[string]interface{}, error) {
+			return map[string]interface{}{"locations": loc("global", "us", "eu")}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "no regional location") {
+			t.Errorf("got %v, want a no regional location error", err)
+		}
+	})
+
+	t.Run("endless pagination", func(t *testing.T) {
+		calls := 0
+		_, err := vertexAIModelGardenEnableModelListRegions(func(string) (map[string]interface{}, error) {
+			calls++
+			return map[string]interface{}{"locations": loc("us-east5"), "nextPageToken": fmt.Sprintf("p%d", calls)}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "more than 100 pages") {
+			t.Errorf("got %v, want a page limit error", err)
+		}
+		if calls != vertexAIModelGardenEnableModelMaxLocationPages {
+			t.Errorf("got %d calls, want %d", calls, vertexAIModelGardenEnableModelMaxLocationPages)
+		}
+	})
+
+	t.Run("repeated page token", func(t *testing.T) {
+		var tokens []string
+		_, err := vertexAIModelGardenEnableModelListRegions(func(pageToken string) (map[string]interface{}, error) {
+			tokens = append(tokens, pageToken)
+			return map[string]interface{}{"locations": loc("us-east5"), "nextPageToken": "same"}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), `repeated the page token "same"`) {
+			t.Errorf("got %v, want a repeated page token error", err)
+		}
+		if want := []string{"", "same"}; !reflect.DeepEqual(tokens, want) {
+			t.Errorf("page tokens %q, want %q", tokens, want)
+		}
+	})
+}
+
+func TestVertexAIModelGardenEnableModelBaseUrls(t *testing.T) {
+	t.Parallel()
+
+	regional, global, err := vertexAIModelGardenEnableModelBaseUrls("https://{{"{{"}}region{{"}}"}}-aiplatform.googleapis.com/v1beta1/")
+	if err != nil {
+		t.Fatalf("unexpected error %v", err)
+	}
+	if regional != "https://{{"{{"}}region{{"}}"}}-aiplatform.googleapis.com/v1beta1/" || global != "https://aiplatform.googleapis.com/v1beta1/" {
+		t.Errorf("got %q and %q", regional, global)
+	}
+	for _, bad := range []string{
+		"https://aiplatform.example.com/v1beta1/",
+		"https://aiplatform.googleapis.com/v1beta1/{{"{{"}}region{{"}}"}}-x/",
+		"{{"{{"}}region{{"}}"}}-aiplatform.googleapis.com/v1beta1/",
+		"https://{{"{{"}}region{{"}}"}}-",
+	} {
+		if _, _, err := vertexAIModelGardenEnableModelBaseUrls(bad); err == nil {
+			t.Errorf("got no error for %q, whose host does not start with the region placeholder", bad)
+		}
+	}
+}
+
+func TestVertexAIModelGardenEnableModelSchemaConflicts(t *testing.T) {
+	t.Parallel()
+
+	const model = "publishers/anthropic/models/claude-haiku-4-5"
+	cases := map[string]struct {
+		raw     map[string]interface{}
+		wantErr bool
+	}{
+		"no mode field":          {raw: map[string]interface{}{}},
+		"region":                 {raw: map[string]interface{}{"region": "us-east5"}},
+		"regions":                {raw: map[string]interface{}{"regions": []interface{}{"us-east5", "europe-west1"}}},
+		"all_regions":            {raw: map[string]interface{}{"all_regions": true}},
+		"region and regions":     {raw: map[string]interface{}{"region": "us-east5", "regions": []interface{}{"us-east5"}}, wantErr: true},
+		// all_regions = true with region or regions is refused at plan by
+		// vertexAIModelGardenEnableModelModeDiff, not by the schema.
+		"regions and all_regions = false": {raw: map[string]interface{}{"regions": []interface{}{"us-east5"}, "all_regions": false}},
+		"global in regions":      {raw: map[string]interface{}{"regions": []interface{}{"global"}}, wantErr: true},
+		"multi-region in regions": {raw: map[string]interface{}{"regions": []interface{}{"us"}}, wantErr: true},
+		"global as region":       {raw: map[string]interface{}{"region": "global"}, wantErr: true},
+		"region and all_regions = false": {raw: map[string]interface{}{"region": "us-east5", "all_regions": false}},
+		"empty regions":          {raw: map[string]interface{}{"regions": []interface{}{}}, wantErr: true},
+	}
+	for name, tc := range cases {
+		tc.raw["publisher_model_name"] = model
+		diags := ResourceVertexAIModelGardenEnableModel().Validate(terraform.NewResourceConfigRaw(tc.raw))
+		if diags.HasError() != tc.wantErr {
+			t.Errorf("%s: got errors %v, want an error: %v", name, diags, tc.wantErr)
+		}
+	}
+}
+
+// vertexAIModelGardenEnableModelFakeAPI is a fake Vertex AI API. It answers
+// every host, so the test sees which regional or global host each call went
+// to.
+type vertexAIModelGardenEnableModelFakeAPI struct {
+	t           *testing.T
+	// globalEnable answers EnableModel on the global host; nil means such a
+	// call is unexpected.
+	globalEnable func(w http.ResponseWriter)
+	globalCalls  int
+	otherHosts   []string
+	listStatus  int
+	enable      map[string]func(w http.ResponseWriter)
+	mu          sync.Mutex
+	enableCalls []string
+}
+
+func (f *vertexAIModelGardenEnableModelFakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	host := strings.Split(r.Host, ":")[0]
+	switch {
+	case r.Method == "GET" && host == "aiplatform.googleapis.com" && r.URL.Path == "/v1beta1/projects/p/locations":
+		if f.listStatus != 0 {
+			vertexAIModelGardenEnableModelWriteError(w, f.listStatus, "IAM_PERMISSION_DENIED", "iam.googleapis.com")
+			return
+		}
+		page := map[string]interface{}{
+			"locations": []interface{}{
+				map[string]interface{}{"locationId": "global"},
+				map[string]interface{}{"locationId": "us-east5"},
+				map[string]interface{}{"locationId": "africa-south1"},
+			},
+			"nextPageToken": "a+b/c=",
+		}
+		if r.URL.Query().Get("pageToken") == "a+b/c=" {
+			page = map[string]interface{}{
+				"locations": []interface{}{
+					map[string]interface{}{"locationId": "us"},
+					map[string]interface{}{"locationId": "europe-west1"},
+					map[string]interface{}{"locationId": "us-east5"},
+				},
+			}
+		}
+		json.NewEncoder(w).Encode(page)
+	case r.Method == "POST" && strings.HasSuffix(host, "-aiplatform.googleapis.com") && r.URL.Path == "/v1beta1/projects/p/publishers/anthropic/models/claude-haiku-4-5:enableModel":
+		region := strings.TrimSuffix(host, "-aiplatform.googleapis.com")
+		f.mu.Lock()
+		f.enableCalls = append(f.enableCalls, region)
+		f.mu.Unlock()
+		if answer, ok := f.enable[region]; ok {
+			answer(w)
+			return
+		}
+		vertexAIModelGardenEnableModelWriteError(w, 404, "PUBLISHER_MODEL_NOT_FOUND", "aiplatform.googleapis.com")
+	case r.Method == "POST" && (host == "aiplatform.googleapis.com" || strings.HasSuffix(host, ".rep.googleapis.com")) && f.globalEnable != nil:
+		f.mu.Lock()
+		f.globalCalls++
+		f.otherHosts = append(f.otherHosts, host)
+		f.mu.Unlock()
+		f.globalEnable(w)
+	default:
+		// 400 is not retried, so a call to a wrong host fails fast.
+		f.t.Errorf("unexpected call %s %s%s", r.Method, r.Host, r.URL.Path)
+		w.WriteHeader(400)
+	}
+}
+
+func vertexAIModelGardenEnableModelWriteError(w http.ResponseWriter, code int, reason, domain string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	fmt.Fprintf(w, `{"error":{"code":%d,"message":"fake %s","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":%q,"domain":%q}]}}`, code, reason, reason, domain)
+}
+
+func vertexAIModelGardenEnableModelWriteJSON(body string) func(w http.ResponseWriter) {
+	return func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	}
+}
+
+// TestVertexAIModelGardenEnableModelCreate runs the create function against
+// a fake API on the real default endpoints, through transport_tpg.SendRequest.
+func TestVertexAIModelGardenEnableModelCreate(t *testing.T) {
+	t.Parallel()
+
+	succeeded := vertexAIModelGardenEnableModelWriteJSON(`{"enablementState":"ENABLEMENT_STATE_SUCCEEDED","publisherEndpoint":"projects/p/locations/us-east5/publishers/anthropic/models/claude-haiku-4-5"}`)
+	cases := map[string]struct {
+		raw            map[string]interface{}
+		providerRegion string
+		listStatus     int
+		enable         map[string]func(w http.ResponseWriter)
+		wantErrIn      []string
+		wantCalls      []string
+		wantEnabled    []interface{}
+		wantUnserved   []interface{}
+		wantState      string
+		wantRegion     string
+	}{
+		"single region from the provider": {
+			raw:            map[string]interface{}{},
+			providerRegion: "us-east5",
+			enable:         map[string]func(w http.ResponseWriter){"us-east5": succeeded},
+			wantCalls:      []string{"us-east5"},
+			wantEnabled:    []interface{}{"us-east5"},
+			wantUnserved:   []interface{}{},
+			wantState:      "ENABLEMENT_STATE_SUCCEEDED",
+			wantRegion:     "us-east5",
+		},
+		"all_regions without a provider region": {
+			raw: map[string]interface{}{"all_regions": true},
+			enable: map[string]func(w http.ResponseWriter){
+				"us-east5":     succeeded,
+				"europe-west1": succeeded,
+			},
+			wantCalls:    []string{"africa-south1", "europe-west1", "us-east5"},
+			wantEnabled:  []interface{}{"europe-west1", "us-east5"},
+			wantUnserved: []interface{}{"africa-south1"},
+		},
+		"all_regions tries every region after a failure": {
+			raw: map[string]interface{}{"all_regions": true},
+			enable: map[string]func(w http.ResponseWriter){
+				"africa-south1": func(w http.ResponseWriter) {
+					vertexAIModelGardenEnableModelWriteError(w, 404, "PUBLISHER_MODEL_NO_ENTITLEMENT", "aiplatform.googleapis.com")
+				},
+				"europe-west1": vertexAIModelGardenEnableModelWriteJSON(`{"enablementState":"ENABLEMENT_STATE_FAILED"}`),
+				"us-east5":     succeeded,
+			},
+			wantCalls: []string{"africa-south1", "europe-west1", "us-east5"},
+			wantErrIn: []string{"failed in 2 of 3 regions", "africa-south1: PUBLISHER_MODEL_NO_ENTITLEMENT", "europe-west1: ENABLEMENT_STATE_FAILED", "reported success in 1 region: us-east5"},
+		},
+		"all_regions with a refused location list": {
+			raw:        map[string]interface{}{"all_regions": true},
+			listStatus: 403,
+			wantErrIn:  []string{"listing the Vertex AI locations", "set regions"},
+		},
+		"regions with an unserved region": {
+			raw:       map[string]interface{}{"regions": []interface{}{"us-east5", "asia-east1"}},
+			enable:    map[string]func(w http.ResponseWriter){"us-east5": succeeded},
+			wantCalls: []string{"asia-east1", "us-east5"},
+			wantErrIn: []string{"asia-east1: PUBLISHER_MODEL_NOT_FOUND", "Remove the region from regions"},
+		},
+		"single region from a global provider region": {
+			raw:            map[string]interface{}{},
+			providerRegion: "global",
+			enable:         map[string]func(w http.ResponseWriter){"global": succeeded},
+			wantCalls:      []string{"global"},
+			wantEnabled:    []interface{}{},
+			wantUnserved:   []interface{}{},
+			wantState:      "ENABLEMENT_STATE_SUCCEEDED",
+			wantRegion:     "",
+		},
+		"single region ENABLEMENT_STATE_FAILED leaves no ID": {
+			raw:            map[string]interface{}{},
+			providerRegion: "us-east5",
+			enable:         map[string]func(w http.ResponseWriter){"us-east5": vertexAIModelGardenEnableModelWriteJSON(`{"enablementState":"ENABLEMENT_STATE_FAILED"}`)},
+			wantCalls:      []string{"us-east5"},
+			wantErrIn:      []string{"ENABLEMENT_STATE_FAILED and gave no reason"},
+		},
+		// Released behaviour: the single region mode accepts an empty answer.
+		"single region with an empty answer": {
+			raw:            map[string]interface{}{},
+			providerRegion: "us-east5",
+			enable:         map[string]func(w http.ResponseWriter){"us-east5": vertexAIModelGardenEnableModelWriteJSON(`{}`)},
+			wantCalls:      []string{"us-east5"},
+			wantEnabled:    []interface{}{"us-east5"},
+			wantUnserved:   []interface{}{},
+			wantState:      "",
+			wantRegion:     "us-east5",
+		},
+		"regions with an empty answer": {
+			raw:       map[string]interface{}{"regions": []interface{}{"us-east5", "europe-west1"}},
+			enable:    map[string]func(w http.ResponseWriter){"us-east5": succeeded, "europe-west1": vertexAIModelGardenEnableModelWriteJSON(`{}`)},
+			wantCalls: []string{"europe-west1", "us-east5"},
+			wantErrIn: []string{"failed in 1 of 2 regions", "europe-west1: unexpected answer: HTTP 200 with an empty body"},
+		},
+		"region with all_regions = false": {
+			raw:          map[string]interface{}{"region": "europe-west1", "all_regions": false},
+			enable:       map[string]func(w http.ResponseWriter){"europe-west1": succeeded},
+			wantCalls:    []string{"europe-west1"},
+			wantEnabled:  []interface{}{"europe-west1"},
+			wantUnserved: []interface{}{},
+			wantState:    "ENABLEMENT_STATE_SUCCEEDED",
+			wantRegion:   "europe-west1",
+		},
+		"regions with all_regions = false": {
+			raw:          map[string]interface{}{"regions": []interface{}{"us-east5"}, "all_regions": false},
+			enable:       map[string]func(w http.ResponseWriter){"us-east5": succeeded},
+			wantCalls:    []string{"us-east5"},
+			wantEnabled:  []interface{}{"us-east5"},
+			wantUnserved: []interface{}{},
+		},
+		"single region PUBLISHER_MODEL_NO_ENTITLEMENT": {
+			raw: map[string]interface{}{"region": "us-east5"},
+			enable: map[string]func(w http.ResponseWriter){"us-east5": func(w http.ResponseWriter) {
+				vertexAIModelGardenEnableModelWriteError(w, 404, "PUBLISHER_MODEL_NO_ENTITLEMENT", "aiplatform.googleapis.com")
+			}},
+			wantErrIn: []string{"Marketplace entitlement", "aiplatform.endpoints.create"},
+			wantCalls: []string{"us-east5"},
+		},
+		"regions": {
+			raw:          map[string]interface{}{"regions": []interface{}{"us-east5", "europe-west1"}},
+			enable:       map[string]func(w http.ResponseWriter){"us-east5": succeeded, "europe-west1": succeeded},
+			wantCalls:    []string{"europe-west1", "us-east5"},
+			wantEnabled:  []interface{}{"europe-west1", "us-east5"},
+			wantUnserved: []interface{}{},
+		},
+	}
+	for name, tc := range cases {
+		tc := tc
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fake := &vertexAIModelGardenEnableModelFakeAPI{t: t, listStatus: tc.listStatus, enable: tc.enable}
+			srv := httptest.NewTLSServer(fake)
+			defer srv.Close()
+			tr := srv.Client().Transport.(*http.Transport).Clone()
+			tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+			tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+			}
+			config := &transport_tpg.Config{
+				Project:   "p",
+				Region:    tc.providerRegion,
+				UserAgent: "test",
+				Client:    &http.Client{Transport: tr},
+			}
+
+			tc.raw["publisher_model_name"] = "publishers/anthropic/models/claude-haiku-4-5"
+			d := schema.TestResourceDataRaw(t, ResourceVertexAIModelGardenEnableModel().Schema, tc.raw)
+			err := resourceVertexAIModelGardenEnableModelCreate(d, config)
+
+			fake.mu.Lock()
+			calls := append([]string(nil), fake.enableCalls...)
+			fake.mu.Unlock()
+			if !reflect.DeepEqual(calls, tc.wantCalls) {
+				t.Errorf("enableModel calls %v, want %v", calls, tc.wantCalls)
+			}
+			if len(tc.wantErrIn) > 0 {
+				if err == nil {
+					t.Fatalf("got no error, want one")
+				}
+				for _, want := range tc.wantErrIn {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q does not contain %q", err.Error(), want)
+					}
+				}
+				if d.Id() != "" {
+					t.Errorf("ID %q is set after a failed create", d.Id())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error %v", err)
+			}
+			if want := "projects/p/publishers/anthropic/models/claude-haiku-4-5"; d.Id() != want {
+				t.Errorf("ID %q, want %q", d.Id(), want)
+			}
+			if got := d.Get("enabled_regions").([]interface{}); !reflect.DeepEqual(got, tc.wantEnabled) {
+				t.Errorf("enabled_regions %v, want %v", got, tc.wantEnabled)
+			}
+			if got := d.Get("unserved_regions").([]interface{}); !reflect.DeepEqual(got, tc.wantUnserved) {
+				t.Errorf("unserved_regions %v, want %v", got, tc.wantUnserved)
+			}
+			if got := d.Get("enablement_state").(string); got != tc.wantState {
+				t.Errorf("enablement_state %q, want %q", got, tc.wantState)
+			}
+			if got := d.Get("region").(string); got != tc.wantRegion {
+				t.Errorf("region %q, want %q", got, tc.wantRegion)
+			}
+		})
+	}
+}
+
+func TestVertexAIModelGardenEnableModelCallTimeout(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	cases := map[string]struct {
+		deadline    time.Time
+		callCap     int
+		wantTimeout time.Duration
+		wantOK      bool
+	}{
+		"more time left than the cap": {deadline: now.Add(10 * time.Minute), wantTimeout: 2 * time.Minute, wantOK: true},
+		"less time left than the cap": {deadline: now.Add(30 * time.Second), wantTimeout: 30 * time.Second, wantOK: true},
+		"deadline reached":            {deadline: now, wantOK: false},
+		"deadline passed":             {deadline: now.Add(-time.Second), wantOK: false},
+		"no cap (zero)":               {deadline: now.Add(10 * time.Minute), callCap: -1, wantTimeout: 10 * time.Minute, wantOK: true},
+		"no cap (negative)":           {deadline: now.Add(10 * time.Minute), callCap: -2, wantTimeout: 10 * time.Minute, wantOK: true},
+	}
+	for name, tc := range cases {
+		callCap := 2 * time.Minute
+		switch tc.callCap {
+		case -1:
+			callCap = 0
+		case -2:
+			callCap = -time.Second
+		}
+		got, ok := vertexAIModelGardenEnableModelCallTimeout(now, tc.deadline, callCap)
+		if ok != tc.wantOK || got != tc.wantTimeout {
+			t.Errorf("%s: got %v %v, want %v %v", name, got, ok, tc.wantTimeout, tc.wantOK)
+		}
+	}
+}
+
+// vertexAIModelGardenEnableModelTestConfig returns a provider config whose
+// HTTP client sends every host to the fake API.
+func vertexAIModelGardenEnableModelTestConfig(t *testing.T, fake http.Handler) *transport_tpg.Config {
+	srv := httptest.NewTLSServer(fake)
+	t.Cleanup(srv.Close)
+	tr := srv.Client().Transport.(*http.Transport).Clone()
+	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+	}
+	return &transport_tpg.Config{Project: "p", UserAgent: "test", Client: &http.Client{Transport: tr}}
+}
+
+// A region that keeps answering 503 is given up after the per-call cap, and
+// the other regions are still called.
+func TestVertexAIModelGardenEnableModelCreateInRegionsCallCap(t *testing.T) {
+	t.Parallel()
+
+	fake := &vertexAIModelGardenEnableModelFakeAPI{t: t, enable: map[string]func(w http.ResponseWriter){
+		"asia-east1": func(w http.ResponseWriter) { w.WriteHeader(503) },
+		"europe-west1": vertexAIModelGardenEnableModelWriteJSON(`{"enablementState":"ENABLEMENT_STATE_SUCCEEDED"}`),
+		"us-east5":     vertexAIModelGardenEnableModelWriteJSON(`{"enablementState":"ENABLEMENT_STATE_SUCCEEDED"}`),
+	}}
+	config := vertexAIModelGardenEnableModelTestConfig(t, fake)
+	d := schema.TestResourceDataRaw(t, ResourceVertexAIModelGardenEnableModel().Schema, map[string]interface{}{
+		"publisher_model_name": "publishers/anthropic/models/claude-haiku-4-5",
+		"regions":              []interface{}{"asia-east1", "europe-west1", "us-east5"},
+	})
+	// A short create timeout, so that a broken cap fails the elapsed check
+	// below after about 30 seconds instead of hanging.
+	start := time.Now()
+	_, _, err := vertexAIModelGardenEnableModelCreateInRegions(d, config, "test", "p", "p", false, start.Add(30*time.Second), 2*time.Second)
+	if elapsed := time.Since(start); elapsed > 20*time.Second {
+		t.Errorf("took %v, want the 503 region given up after about the 2s cap", elapsed)
+	}
+	if err == nil || !strings.Contains(err.Error(), "  asia-east1: ") || !strings.Contains(err.Error(), "reported success in 2 regions: europe-west1, us-east5") {
+		t.Errorf("got %v, want a failure for asia-east1 and success in the other regions", err)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	called := map[string]bool{}
+	for _, region := range fake.enableCalls {
+		called[region] = true
+	}
+	for _, region := range []string{"asia-east1", "europe-west1", "us-east5"} {
+		if !called[region] {
+			t.Errorf("region %s was not called; calls %v", region, fake.enableCalls)
+		}
+	}
+}
+
+// A region that did not pass schema validation is refused before any call.
+func TestVertexAIModelGardenEnableModelCreateInRegionsRechecksRegions(t *testing.T) {
+	t.Parallel()
+
+	fake := &vertexAIModelGardenEnableModelFakeAPI{t: t}
+	config := vertexAIModelGardenEnableModelTestConfig(t, fake)
+	d := schema.TestResourceDataRaw(t, ResourceVertexAIModelGardenEnableModel().Schema, map[string]interface{}{
+		"publisher_model_name": "publishers/anthropic/models/claude-haiku-4-5",
+		"regions":              []interface{}{"us-east5", "global"},
+	})
+	_, _, err := vertexAIModelGardenEnableModelCreateInRegions(d, config, "test", "p", "p", false, time.Now().Add(time.Minute), time.Minute)
+	if err == nil || !strings.Contains(err.Error(), `"global" is not a regional location id`) {
+		t.Errorf("got %v, want a refusal of global", err)
+	}
+	if len(fake.enableCalls) != 0 {
+		t.Errorf("got calls %v, want none", fake.enableCalls)
+	}
+}
+
+// vertexAIModelGardenEnableModelGRPC drives the resource through the SDK gRPC
+// provider server, the path Terraform uses for upgrade, plan and apply.
+type vertexAIModelGardenEnableModelGRPC struct {
+	t      *testing.T
+	srv    tfprotov5.ProviderServer
+	rr     *schema.Resource
+	ty     cty.Type
+	config *transport_tpg.Config
+}
+
+const vertexAIModelGardenEnableModelTypeName = "google_vertex_ai_model_garden_enable_model"
+
+func newVertexAIModelGardenEnableModelGRPC(t *testing.T, config *transport_tpg.Config) *vertexAIModelGardenEnableModelGRPC {
+	rr := ResourceVertexAIModelGardenEnableModel()
+	p := &schema.Provider{ResourcesMap: map[string]*schema.Resource{vertexAIModelGardenEnableModelTypeName: rr}}
+	p.SetMeta(config)
+	return &vertexAIModelGardenEnableModelGRPC{t: t, srv: schema.NewGRPCProviderServer(p), rr: rr, ty: rr.CoreConfigSchema().ImpliedType(), config: config}
+}
+
+// object builds a value of the resource type; attributes not in set are null.
+func (g *vertexAIModelGardenEnableModelGRPC) object(set map[string]cty.Value) cty.Value {
+	m := map[string]cty.Value{}
+	for k, at := range g.ty.AttributeTypes() {
+		if v, ok := set[k]; ok {
+			m[k] = v
+		} else {
+			m[k] = cty.NullVal(at)
+		}
+	}
+	return cty.ObjectVal(m)
+}
+
+func (g *vertexAIModelGardenEnableModelGRPC) encode(v cty.Value) *tfprotov5.DynamicValue {
+	b, err := msgpack.Marshal(v, g.ty)
+	if err != nil {
+		g.t.Fatalf("marshal: %v", err)
+	}
+	return &tfprotov5.DynamicValue{MsgPack: b}
+}
+
+func (g *vertexAIModelGardenEnableModelGRPC) decode(v *tfprotov5.DynamicValue) cty.Value {
+	out, err := msgpack.Unmarshal(v.MsgPack, g.ty)
+	if err != nil {
+		g.t.Fatalf("unmarshal: %v", err)
+	}
+	return out
+}
+
+func (g *vertexAIModelGardenEnableModelGRPC) fail(step string, diags []*tfprotov5.Diagnostic) {
+	for _, d := range diags {
+		if d.Severity == tfprotov5.DiagnosticSeverityError {
+			g.t.Fatalf("%s: %s %s", step, d.Summary, d.Detail)
+		}
+	}
+}
+
+// plan plans cfg on top of prior the way Terraform core does: the proposed
+// state takes the configured values and, for computed attributes not in the
+// configuration, the prior values.
+func (g *vertexAIModelGardenEnableModelGRPC) plan(prior cty.Value, priorPrivate []byte, cfg map[string]cty.Value) *tfprotov5.PlanResourceChangeResponse {
+	proposed := map[string]cty.Value{}
+	for k := range g.ty.AttributeTypes() {
+		if v, ok := cfg[k]; ok {
+			proposed[k] = v
+		} else if s, ok := g.rr.Schema[k]; (ok && s.Computed) || k == "id" {
+			if !prior.IsNull() {
+				proposed[k] = prior.GetAttr(k)
+			}
+		}
+	}
+	resp, err := g.srv.PlanResourceChange(context.Background(), &tfprotov5.PlanResourceChangeRequest{
+		TypeName:         vertexAIModelGardenEnableModelTypeName,
+		PriorState:       g.encode(prior),
+		ProposedNewState: g.encode(g.object(proposed)),
+		Config:           g.encode(g.object(cfg)),
+		PriorPrivate:     priorPrivate,
+	})
+	if err != nil {
+		g.t.Fatalf("plan: %v", err)
+	}
+	g.fail("plan", resp.Diagnostics)
+	return resp
+}
+
+// create plans and applies cfg from no prior state and returns the new state.
+func (g *vertexAIModelGardenEnableModelGRPC) create(cfg map[string]cty.Value) (cty.Value, []byte) {
+	null := cty.NullVal(g.ty)
+	planned := g.plan(null, nil, cfg)
+	resp, err := g.srv.ApplyResourceChange(context.Background(), &tfprotov5.ApplyResourceChangeRequest{
+		TypeName:       vertexAIModelGardenEnableModelTypeName,
+		PriorState:     g.encode(null),
+		PlannedState:   planned.PlannedState,
+		Config:         g.encode(g.object(cfg)),
+		PlannedPrivate: planned.PlannedPrivate,
+	})
+	if err != nil {
+		g.t.Fatalf("apply: %v", err)
+	}
+	g.fail("apply", resp.Diagnostics)
+	state := g.decode(resp.NewState)
+	if state.IsNull() {
+		g.t.Fatalf("apply: state is null")
+	}
+	return state, resp.Private
+}
+
+// upgradeAndRefresh runs a raw JSON state of the given schema version through
+// UpgradeResourceState and ReadResource, as Terraform does before a plan.
+func (g *vertexAIModelGardenEnableModelGRPC) upgradeAndRefresh(rawState map[string]interface{}, version int64) cty.Value {
+	raw, err := json.Marshal(rawState)
+	if err != nil {
+		g.t.Fatalf("marshal raw state: %v", err)
+	}
+	up, err := g.srv.UpgradeResourceState(context.Background(), &tfprotov5.UpgradeResourceStateRequest{
+		TypeName: vertexAIModelGardenEnableModelTypeName,
+		Version:  version,
+		RawState: &tfprotov5.RawState{JSON: raw},
+	})
+	if err != nil {
+		g.t.Fatalf("upgrade: %v", err)
+	}
+	g.fail("upgrade", up.Diagnostics)
+	read, err := g.srv.ReadResource(context.Background(), &tfprotov5.ReadResourceRequest{
+		TypeName:     vertexAIModelGardenEnableModelTypeName,
+		CurrentState: up.UpgradedState,
+	})
+	if err != nil {
+		g.t.Fatalf("read: %v", err)
+	}
+	g.fail("read", read.Diagnostics)
+	return g.decode(read.NewState)
+}
+
+// noChanges fails the test when the plan differs from prior or replaces it.
+func (g *vertexAIModelGardenEnableModelGRPC) noChanges(label string, prior cty.Value, resp *tfprotov5.PlanResourceChangeResponse) {
+	planned := g.decode(resp.PlannedState)
+	var changes []string
+	for k := range g.ty.AttributeTypes() {
+		if a, b := prior.GetAttr(k), planned.GetAttr(k); !a.RawEquals(b) {
+			changes = append(changes, fmt.Sprintf("%s: %#v -> %#v", k, a, b))
+		}
+	}
+	sort.Strings(changes)
+	if len(changes) > 0 || len(resp.RequiresReplace) > 0 {
+		g.t.Errorf("%s: plan is not clean: changes %v, requires replace %v", label, changes, resp.RequiresReplace)
+	}
+}
+
+func vertexAIModelGardenEnableModelTestList(regions ...string) cty.Value {
+	if len(regions) == 0 {
+		return cty.ListValEmpty(cty.String)
+	}
+	var vs []cty.Value
+	for _, r := range regions {
+		vs = append(vs, cty.StringVal(r))
+	}
+	return cty.ListVal(vs)
+}
+
+// (1) State written by the released provider plans clean with an unchanged
+// configuration.
+func TestVertexAIModelGardenEnableModelGRPCUpgradeFromReleased(t *testing.T) {
+	t.Parallel()
+
+	const model = "publishers/anthropic/models/claude-haiku-4-5"
+	cases := map[string]struct {
+		endpoint     interface{}
+		wantEnabled  cty.Value
+	}{
+		"with publisher_endpoint":    {endpoint: "projects/p/locations/us-east5/" + model, wantEnabled: vertexAIModelGardenEnableModelTestList("us-east5")},
+		"without publisher_endpoint": {endpoint: nil, wantEnabled: vertexAIModelGardenEnableModelTestList()},
+	}
+	for name, tc := range cases {
+		fake := &vertexAIModelGardenEnableModelFakeAPI{t: t}
+		config := vertexAIModelGardenEnableModelTestConfig(t, fake)
+		config.Region = "us-east5"
+		g := newVertexAIModelGardenEnableModelGRPC(t, config)
+
+		// The attributes of the released resource, as it writes them.
+		state := g.upgradeAndRefresh(map[string]interface{}{
+			"id":                   "projects/p/" + model,
+			"project":              "p",
+			"publisher_model_name": model,
+			"enablement_state":     "ENABLEMENT_STATE_SUCCEEDED",
+			"publisher_endpoint":   tc.endpoint,
+			"timeouts":             nil,
+		}, 0)
+		if got := state.GetAttr("enabled_regions"); !got.RawEquals(tc.wantEnabled) {
+			t.Errorf("%s: upgraded enabled_regions %#v, want %#v", name, got, tc.wantEnabled)
+		}
+		if got := state.GetAttr("unserved_regions"); !got.RawEquals(vertexAIModelGardenEnableModelTestList()) {
+			t.Errorf("%s: upgraded unserved_regions %#v, want an empty list", name, got)
+		}
+		resp := g.plan(state, nil, map[string]cty.Value{"publisher_model_name": cty.StringVal(model)})
+		g.noChanges(name, state, resp)
+		if tc.endpoint != nil {
+			// Adding region = the region the released resource enabled
+			// plans no replacement.
+			resp = g.plan(state, nil, map[string]cty.Value{"publisher_model_name": cty.StringVal(model), "region": cty.StringVal("us-east5")})
+			g.noChanges(name+", region set to the same region", state, resp)
+		}
+		if len(fake.enableCalls) != 0 {
+			t.Errorf("%s: got enableModel calls %v during upgrade and plan", name, fake.enableCalls)
+		}
+	}
+}
+
+// (2) A create in each mode, then a plan with the same configuration, is
+// clean. (3) In the single region mode a changed provider region does not
+// change the plan either.
+func TestVertexAIModelGardenEnableModelGRPCCreateThenPlan(t *testing.T) {
+	t.Parallel()
+
+	const model = "publishers/anthropic/models/claude-haiku-4-5"
+	succeeded := vertexAIModelGardenEnableModelWriteJSON(`{"enablementState":"ENABLEMENT_STATE_SUCCEEDED"}`)
+	cases := map[string]struct {
+		cfg          map[string]cty.Value
+		wantEnabled  cty.Value
+		wantUnserved cty.Value
+	}{
+		"single region": {
+			cfg:          map[string]cty.Value{"publisher_model_name": cty.StringVal(model)},
+			wantEnabled:  vertexAIModelGardenEnableModelTestList("us-east5"),
+			wantUnserved: vertexAIModelGardenEnableModelTestList(),
+		},
+		"regions": {
+			cfg:          map[string]cty.Value{"publisher_model_name": cty.StringVal(model), "regions": cty.SetVal([]cty.Value{cty.StringVal("us-east5"), cty.StringVal("europe-west1")})},
+			wantEnabled:  vertexAIModelGardenEnableModelTestList("europe-west1", "us-east5"),
+			wantUnserved: vertexAIModelGardenEnableModelTestList(),
+		},
+		"all_regions": {
+			cfg:          map[string]cty.Value{"publisher_model_name": cty.StringVal(model), "all_regions": cty.True},
+			wantEnabled:  vertexAIModelGardenEnableModelTestList("europe-west1", "us-east5"),
+			wantUnserved: vertexAIModelGardenEnableModelTestList("africa-south1"),
+		},
+		"all_regions, nothing unserved": {
+			cfg:          map[string]cty.Value{"publisher_model_name": cty.StringVal(model), "all_regions": cty.True},
+			wantEnabled:  vertexAIModelGardenEnableModelTestList("africa-south1", "europe-west1", "us-east5"),
+			wantUnserved: vertexAIModelGardenEnableModelTestList(),
+		},
+	}
+	for name, tc := range cases {
+		enable := map[string]func(w http.ResponseWriter){"us-east5": succeeded, "europe-west1": succeeded}
+		if name == "all_regions, nothing unserved" {
+			enable["africa-south1"] = succeeded
+		}
+		fake := &vertexAIModelGardenEnableModelFakeAPI{t: t, enable: enable}
+		config := vertexAIModelGardenEnableModelTestConfig(t, fake)
+		config.Region = "us-east5"
+		g := newVertexAIModelGardenEnableModelGRPC(t, config)
+
+		state, private := g.create(tc.cfg)
+		if got := state.GetAttr("enabled_regions"); !got.RawEquals(tc.wantEnabled) {
+			t.Errorf("%s: enabled_regions %#v, want %#v", name, got, tc.wantEnabled)
+		}
+		if got := state.GetAttr("unserved_regions"); !got.RawEquals(tc.wantUnserved) {
+			t.Errorf("%s: unserved_regions %#v, want %#v", name, got, tc.wantUnserved)
+		}
+		g.noChanges(name+", same config", state, g.plan(state, private, tc.cfg))
+
+		// The released resource ignores a later change of the provider
+		// region; so does this one.
+		config.Region = "europe-west4"
+		g.noChanges(name+", changed provider region", state, g.plan(state, private, tc.cfg))
+	}
+}
+
+func TestVertexAIModelGardenEnableModelUpgradeV0(t *testing.T) {
+	t.Parallel()
+
+	const model = "publishers/anthropic/models/claude-haiku-4-5"
+	cases := map[string]struct {
+		state        map[string]any
+		wantRegion   any
+		wantEnabled  []any
+		wantUnserved []any
+	}{
+		"regional endpoint": {
+			state:       map[string]any{"publisher_endpoint": "projects/123/locations/us-east5/" + model},
+			wantRegion:  "us-east5",
+			wantEnabled: []any{"us-east5"},
+		},
+		"global location": {
+			state:       map[string]any{"publisher_endpoint": "projects/123/locations/global/" + model},
+			wantEnabled: []any{},
+		},
+		"multi-region location": {
+			state:       map[string]any{"publisher_endpoint": "projects/123/locations/us/" + model},
+			wantEnabled: []any{},
+		},
+		"no locations segment": {
+			state:       map[string]any{"publisher_endpoint": "projects/123/" + model},
+			wantEnabled: []any{},
+		},
+		"missing key": {
+			state:       map[string]any{},
+			wantEnabled: []any{},
+		},
+		"null endpoint": {
+			state:       map[string]any{"publisher_endpoint": nil},
+			wantEnabled: []any{},
+		},
+		"hostile text": {
+			state:       map[string]any{"publisher_endpoint": "projects/123/locations/us-east5\"; rm -rf ~ #/" + model},
+			wantEnabled: []any{},
+		},
+		"hostile location with a region prefix": {
+			state:       map[string]any{"publisher_endpoint": "projects/123/locations/us-east5\nglobal/" + model},
+			wantEnabled: []any{},
+		},
+		"not a string": {
+			state:       map[string]any{"publisher_endpoint": 42},
+			wantEnabled: []any{},
+		},
+		"existing values are kept": {
+			state: map[string]any{
+				"publisher_endpoint": "projects/123/locations/us-east5/" + model,
+				"region":             "europe-west1",
+				"enabled_regions":    []any{"europe-west1"},
+				"unserved_regions":   []any{"asia-east1"},
+			},
+			wantRegion:   "europe-west1",
+			wantEnabled:  []any{"europe-west1"},
+			wantUnserved: []any{"asia-east1"},
+		},
+	}
+	for name, tc := range cases {
+		got, err := ResourceVertexAIModelGardenEnableModelUpgradeV0(context.Background(), tc.state, nil)
+		if err != nil {
+			t.Errorf("%s: unexpected error %v", name, err)
+			continue
+		}
+		if region, ok := got["region"]; ok != (tc.wantRegion != nil) || region != tc.wantRegion && tc.wantRegion != nil {
+			t.Errorf("%s: region %#v (present %v), want %#v", name, region, ok, tc.wantRegion)
+		}
+		if !reflect.DeepEqual(got["enabled_regions"], tc.wantEnabled) {
+			t.Errorf("%s: enabled_regions %#v, want %#v", name, got["enabled_regions"], tc.wantEnabled)
+		}
+		wantUnserved := tc.wantUnserved
+		if wantUnserved == nil {
+			wantUnserved = []any{}
+		}
+		if !reflect.DeepEqual(got["unserved_regions"], wantUnserved) {
+			t.Errorf("%s: unserved_regions %#v, want %#v", name, got["unserved_regions"], wantUnserved)
+		}
+	}
+}
+
+func TestVertexAIModelGardenEnableModelCheckOneMode(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		region, regions, allRegions, wantErr bool
+	}{
+		{false, false, false, false},
+		{true, false, false, false},
+		{false, true, false, false},
+		{false, false, true, false},
+		{true, true, false, true},
+		{true, false, true, true},
+		{false, true, true, true},
+		{true, true, true, true},
+	} {
+		err := vertexAIModelGardenEnableModelCheckOneMode(tc.region, tc.regions, tc.allRegions)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("region=%v regions=%v all_regions=%v: got %v, want an error: %v", tc.region, tc.regions, tc.allRegions, err, tc.wantErr)
+		}
+	}
+
+	// The create refuses a combination that got past plan (for example
+	// because a value was unknown then) before any call.
+	fake := &vertexAIModelGardenEnableModelFakeAPI{t: t}
+	config := vertexAIModelGardenEnableModelTestConfig(t, fake)
+	for name, raw := range map[string]map[string]interface{}{
+		"region and all_regions": {"region": "us-east5", "all_regions": true},
+		"region and regions":     {"region": "us-east5", "regions": []interface{}{"us-east5"}},
+		"regions and all_regions": {"regions": []interface{}{"us-east5"}, "all_regions": true},
+	} {
+		raw["publisher_model_name"] = "publishers/anthropic/models/claude-haiku-4-5"
+		d := schema.TestResourceDataRaw(t, ResourceVertexAIModelGardenEnableModel().Schema, raw)
+		err := resourceVertexAIModelGardenEnableModelCreate(d, config)
+		if err == nil || !strings.Contains(err.Error(), "only one of region, regions and all_regions = true can be set") {
+			t.Errorf("%s: got %v, want the one-mode error", name, err)
+		}
+		if d.Id() != "" {
+			t.Errorf("%s: ID %q set", name, d.Id())
+		}
+	}
+	if len(fake.enableCalls) != 0 {
+		t.Errorf("got enableModel calls %v, want none", fake.enableCalls)
+	}
+}
+
+// When the create timeout has passed, no region is called and each one is
+// reported as not called.
+func TestVertexAIModelGardenEnableModelCreateInRegionsTimeoutReached(t *testing.T) {
+	t.Parallel()
+
+	fake := &vertexAIModelGardenEnableModelFakeAPI{t: t}
+	config := vertexAIModelGardenEnableModelTestConfig(t, fake)
+	d := schema.TestResourceDataRaw(t, ResourceVertexAIModelGardenEnableModel().Schema, map[string]interface{}{
+		"publisher_model_name": "publishers/anthropic/models/claude-haiku-4-5",
+		"regions":              []interface{}{"us-east5", "europe-west1"},
+	})
+	_, _, err := vertexAIModelGardenEnableModelCreateInRegions(d, config, "test", "p", "p", false, time.Now().Add(-time.Second), time.Minute)
+	for _, want := range []string{"failed in 0 of 2 regions; 2 regions were not called because the create timeout was reached:", "europe-west1: not called: the create timeout was reached", "us-east5: not called: the create timeout was reached"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("got %v, want it to contain %q", err, want)
+		}
+	}
+	if len(fake.enableCalls) != 0 {
+		t.Errorf("got calls %v, want none", fake.enableCalls)
+	}
+}
+
+// all_regions = false counts as unset, so it plans with region or regions;
+// all_regions = true with either fails the plan (through the SDK gRPC server,
+// which runs CustomizeDiff with the raw configuration). Unknown values are
+// left to the create.
+func TestVertexAIModelGardenEnableModelGRPCPlanModes(t *testing.T) {
+	t.Parallel()
+
+	const model = "publishers/anthropic/models/claude-haiku-4-5"
+	fake := &vertexAIModelGardenEnableModelFakeAPI{t: t}
+	config := vertexAIModelGardenEnableModelTestConfig(t, fake)
+	g := newVertexAIModelGardenEnableModelGRPC(t, config)
+	regions := cty.SetVal([]cty.Value{cty.StringVal("us-east5")})
+
+	for name, tc := range map[string]struct {
+		cfg     map[string]cty.Value
+		wantErr bool
+	}{
+		"region and all_regions = false":         {cfg: map[string]cty.Value{"region": cty.StringVal("us-east5"), "all_regions": cty.False}},
+		"regions and all_regions = false":        {cfg: map[string]cty.Value{"regions": regions, "all_regions": cty.False}},
+		"all_regions = true":                     {cfg: map[string]cty.Value{"all_regions": cty.True}},
+		"region and all_regions = true":          {cfg: map[string]cty.Value{"region": cty.StringVal("us-east5"), "all_regions": cty.True}, wantErr: true},
+		"regions and all_regions = true":         {cfg: map[string]cty.Value{"regions": regions, "all_regions": cty.True}, wantErr: true},
+		"regions and unknown all_regions":        {cfg: map[string]cty.Value{"regions": regions, "all_regions": cty.UnknownVal(cty.Bool)}},
+		"unknown region and all_regions = true":  {cfg: map[string]cty.Value{"region": cty.UnknownVal(cty.String), "all_regions": cty.True}},
+		"unknown regions and all_regions = true": {cfg: map[string]cty.Value{"regions": cty.UnknownVal(cty.Set(cty.String)), "all_regions": cty.True}},
+	} {
+		tc.cfg["publisher_model_name"] = cty.StringVal(model)
+		tc.cfg["project"] = cty.StringVal("p")
+		// As in plan: with no prior state the proposed state is the
+		// configuration.
+		resp, err := g.srv.PlanResourceChange(context.Background(), &tfprotov5.PlanResourceChangeRequest{
+			TypeName:         vertexAIModelGardenEnableModelTypeName,
+			PriorState:       g.encode(cty.NullVal(g.ty)),
+			ProposedNewState: g.encode(g.object(tc.cfg)),
+			Config:           g.encode(g.object(tc.cfg)),
+		})
+		if err != nil {
+			t.Fatalf("%s: plan: %v", name, err)
+		}
+		var msgs []string
+		for _, d := range resp.Diagnostics {
+			if d.Severity == tfprotov5.DiagnosticSeverityError {
+				msgs = append(msgs, d.Summary+" "+d.Detail)
+			}
+		}
+		gotErr := len(msgs) > 0
+		if gotErr != tc.wantErr {
+			t.Errorf("%s: plan errors %q, want an error: %v", name, msgs, tc.wantErr)
+		}
+		if tc.wantErr && !strings.Contains(strings.Join(msgs, "\n"), "only one of region, regions and all_regions = true can be set") {
+			t.Errorf("%s: plan errors %q, want the one-mode error", name, msgs)
+		}
+	}
+	if len(fake.enableCalls) != 0 || fake.globalCalls != 0 {
+		t.Errorf("got calls %v (global %d), want none", fake.enableCalls, fake.globalCalls)
+	}
+}
+
+// Single region mode with a custom endpoint: the released request goes to
+// that host unchanged. The region is recorded only when the endpoint has a
+// region placeholder somewhere; without one the provider cannot tell which
+// region the host serves, and setting region is an error.
+func TestVertexAIModelGardenEnableModelCreateCustomEndpoint(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name, endpoint, providerRegion, region, wantHost, wantRegion, wantErr string
+	}{
+		{"no placeholder, provider region", "https://aiplatform.googleapis.com/v1beta1/", "us-east5", "", "aiplatform.googleapis.com", "", ""},
+		{"no placeholder, no provider region", "https://aiplatform.googleapis.com/v1beta1/", "", "", "aiplatform.googleapis.com", "", ""},
+		{"placeholder inside the host", "https://aiplatform.{{"{{"}}region{{"}}"}}.rep.googleapis.com/v1beta1/", "us-east5", "", "aiplatform.us-east5.rep.googleapis.com", "us-east5", ""},
+		{"placeholder inside the host, region set", "https://aiplatform.{{"{{"}}region{{"}}"}}.rep.googleapis.com/v1beta1/", "", "europe-west1", "aiplatform.europe-west1.rep.googleapis.com", "europe-west1", ""},
+		{"no placeholder, region set", "https://aiplatform.googleapis.com/v1beta1/", "us-east5", "europe-west1", "", "", "region is set, but the Vertex AI endpoint \"https://aiplatform.googleapis.com/v1beta1/\" has no {{"{{"}}region{{"}}"}} placeholder"},
+	}
+	for _, tc := range cases {
+		fake := &vertexAIModelGardenEnableModelFakeAPI{t: t, globalEnable: vertexAIModelGardenEnableModelWriteJSON(`{"enablementState":"ENABLEMENT_STATE_SUCCEEDED"}`)}
+		config := vertexAIModelGardenEnableModelTestConfig(t, fake)
+		config.Region = tc.providerRegion
+		config.CustomEndpoints = map[string]string{"vertex_ai_custom_endpoint": tc.endpoint}
+		raw := map[string]interface{}{"publisher_model_name": "publishers/anthropic/models/claude-haiku-4-5"}
+		if tc.region != "" {
+			raw["region"] = tc.region
+		}
+		d := schema.TestResourceDataRaw(t, ResourceVertexAIModelGardenEnableModel().Schema, raw)
+		err := resourceVertexAIModelGardenEnableModelCreate(d, config)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%s: got %v, want an error containing %q", tc.name, err, tc.wantErr)
+			}
+			if d.Id() != "" || len(fake.otherHosts) != 0 || len(fake.enableCalls) != 0 {
+				t.Errorf("%s: ID %q, calls %v and %v, want none", tc.name, d.Id(), fake.otherHosts, fake.enableCalls)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: unexpected error %v", tc.name, err)
+			continue
+		}
+		if !reflect.DeepEqual(fake.otherHosts, []string{tc.wantHost}) || len(fake.enableCalls) != 0 {
+			t.Errorf("%s: got calls to %v and regional calls %v, want one call to %s", tc.name, fake.otherHosts, fake.enableCalls, tc.wantHost)
+		}
+		wantEnabled := []interface{}{}
+		if tc.wantRegion != "" {
+			wantEnabled = []interface{}{tc.wantRegion}
+		}
+		if got := d.Get("enabled_regions").([]interface{}); !reflect.DeepEqual(got, wantEnabled) {
+			t.Errorf("%s: enabled_regions %v, want %v", tc.name, got, wantEnabled)
+		}
+		if got := d.Get("region").(string); got != tc.wantRegion {
+			t.Errorf("%s: region %q, want %q", tc.name, got, tc.wantRegion)
+		}
+		if got := d.Get("enablement_state").(string); got != "ENABLEMENT_STATE_SUCCEEDED" {
+			t.Errorf("%s: enablement_state %q", tc.name, got)
+		}
+	}
+}
+
+func TestVertexAIModelGardenEnableModelDeadline(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	for timeout, want := range map[time.Duration]time.Time{
+		0:                now.Add(transport_tpg.DefaultRequestTimeout),
+		-time.Second:     now.Add(transport_tpg.DefaultRequestTimeout),
+		90 * time.Second: now.Add(90 * time.Second),
+	} {
+		if got := vertexAIModelGardenEnableModelDeadline(now, timeout); !got.Equal(want) {
+			t.Errorf("timeout %v: deadline %v, want %v", timeout, got, want)
+		}
+	}
+}
+
+// vertexAIModelGardenEnableModelFakeClock is a clock that moves only when a
+// test moves it.
+type vertexAIModelGardenEnableModelFakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *vertexAIModelGardenEnableModelFakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *vertexAIModelGardenEnableModelFakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+// The deadline of the multi-region create comes from the configured
+// timeouts.create: with a short create timeout and a slow first region, the
+// later regions are not called. The first region moves a fake clock past the
+// deadline instead of waiting. Not parallel, because it replaces the package
+// clock; Go starts the parallel tests only after it has finished.
+func TestVertexAIModelGardenEnableModelGRPCCreateTimeout(t *testing.T) {
+	clock := &vertexAIModelGardenEnableModelFakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	vertexAIModelGardenEnableModelNow = clock.Now
+	t.Cleanup(func() { vertexAIModelGardenEnableModelNow = time.Now })
+
+	const model = "publishers/anthropic/models/claude-haiku-4-5"
+	succeeded := vertexAIModelGardenEnableModelWriteJSON(`{"enablementState":"ENABLEMENT_STATE_SUCCEEDED"}`)
+	fake := &vertexAIModelGardenEnableModelFakeAPI{t: t, enable: map[string]func(w http.ResponseWriter){
+		"asia-east1": func(w http.ResponseWriter) {
+			clock.Advance(2500 * time.Millisecond)
+			succeeded(w)
+		},
+		"europe-west1": succeeded,
+		"us-east5":     succeeded,
+	}}
+	config := vertexAIModelGardenEnableModelTestConfig(t, fake)
+	config.Region = "us-east5"
+	g := newVertexAIModelGardenEnableModelGRPC(t, config)
+
+	timeoutsType := g.ty.AttributeType("timeouts")
+	cfg := map[string]cty.Value{
+		"publisher_model_name": cty.StringVal(model),
+		"regions":              cty.SetVal([]cty.Value{cty.StringVal("asia-east1"), cty.StringVal("europe-west1"), cty.StringVal("us-east5")}),
+		"timeouts": cty.ObjectVal(map[string]cty.Value{
+			"create": cty.StringVal("2s"),
+			"delete": cty.NullVal(timeoutsType.AttributeType("delete")),
+		}),
+	}
+	null := cty.NullVal(g.ty)
+	planned := g.plan(null, nil, cfg)
+	resp, err := g.srv.ApplyResourceChange(context.Background(), &tfprotov5.ApplyResourceChangeRequest{
+		TypeName:       vertexAIModelGardenEnableModelTypeName,
+		PriorState:     g.encode(null),
+		PlannedState:   planned.PlannedState,
+		Config:         g.encode(g.object(cfg)),
+		PlannedPrivate: planned.PlannedPrivate,
+	})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	var msgs []string
+	for _, d := range resp.Diagnostics {
+		msgs = append(msgs, d.Summary+" "+d.Detail)
+	}
+	all := strings.Join(msgs, "\n")
+	for _, want := range []string{"failed in 0 of 3 regions; 2 regions were not called because the create timeout was reached:", "europe-west1: not called: the create timeout was reached", "us-east5: not called: the create timeout was reached"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("diagnostics %q do not contain %q", all, want)
+		}
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if !reflect.DeepEqual(fake.enableCalls, []string{"asia-east1"}) {
+		t.Errorf("enableModel calls %v, want only asia-east1", fake.enableCalls)
+	}
+}
+{{- end }}

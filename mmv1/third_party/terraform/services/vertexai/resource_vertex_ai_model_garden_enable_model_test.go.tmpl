@@ -49,4 +49,120 @@ resource "google_vertex_ai_model_garden_enable_model" "enable" {
 `, context)
 }
 
+// The tests below cover the region, regions and all_regions arguments with
+// the same Google model as the basic test. Like the basic test, they only
+// check the apply and the output-only fields.
+func TestAccVertexAIModelGardenEnableModel_region(t *testing.T) {
+	t.Parallel()
+
+	context := map[string]interface{}{
+		"project_id": envvar.GetTestProjectFromEnv(),
+		// paligemma is served in us-central1 only (measured 2026-12-11).
+		"region": "us-central1",
+	}
+
+	acctest.VcrTest(t, resource.TestCase{
+		PreCheck:                 func() { acctest.AccTestPreCheck(t) },
+		ProtoV5ProviderFactories: acctest.ProtoV5ProviderBetaFactories(t),
+		Steps: []resource.TestStep{
+			{
+				Config: testAccVertexAIModelGardenEnableModel_region(context),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(
+						"google_vertex_ai_model_garden_enable_model.enable", "region", context["region"].(string)),
+					resource.TestCheckResourceAttr(
+						"google_vertex_ai_model_garden_enable_model.enable", "enabled_regions.#", "1"),
+					resource.TestCheckResourceAttr(
+						"google_vertex_ai_model_garden_enable_model.enable", "enabled_regions.0", context["region"].(string)),
+					resource.TestCheckResourceAttr(
+						"google_vertex_ai_model_garden_enable_model.enable", "unserved_regions.#", "0"),
+				),
+			},
+		},
+	})
+}
+
+func testAccVertexAIModelGardenEnableModel_region(context map[string]interface{}) string {
+	return acctest.Nprintf(`
+resource "google_vertex_ai_model_garden_enable_model" "enable" {
+  provider             = google-beta
+  project              = "%{project_id}"
+  region               = "%{region}"
+  publisher_model_name = "publishers/google/models/paligemma@paligemma-224-float32"
+}
+`, context)
+}
+
+func TestAccVertexAIModelGardenEnableModel_regions(t *testing.T) {
+	t.Parallel()
+
+	context := map[string]interface{}{
+		"project_id": envvar.GetTestProjectFromEnv(),
+		// paligemma is served in us-central1 only (measured 2026-12-11).
+		"region": "us-central1",
+	}
+
+	acctest.VcrTest(t, resource.TestCase{
+		PreCheck:                 func() { acctest.AccTestPreCheck(t) },
+		ProtoV5ProviderFactories: acctest.ProtoV5ProviderBetaFactories(t),
+		Steps: []resource.TestStep{
+			{
+				Config: testAccVertexAIModelGardenEnableModel_regions(context),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(
+						"google_vertex_ai_model_garden_enable_model.enable", "enabled_regions.#", "1"),
+					resource.TestCheckResourceAttr(
+						"google_vertex_ai_model_garden_enable_model.enable", "enabled_regions.0", context["region"].(string)),
+					resource.TestCheckResourceAttr(
+						"google_vertex_ai_model_garden_enable_model.enable", "unserved_regions.#", "0"),
+				),
+			},
+		},
+	})
+}
+
+func testAccVertexAIModelGardenEnableModel_regions(context map[string]interface{}) string {
+	return acctest.Nprintf(`
+resource "google_vertex_ai_model_garden_enable_model" "enable" {
+  provider             = google-beta
+  project              = "%{project_id}"
+  regions              = ["%{region}"]
+  publisher_model_name = "publishers/google/models/paligemma@paligemma-224-float32"
+}
+`, context)
+}
+
+func TestAccVertexAIModelGardenEnableModel_allRegions(t *testing.T) {
+	t.Parallel()
+
+	context := map[string]interface{}{
+		"project_id": envvar.GetTestProjectFromEnv(),
+	}
+
+	acctest.VcrTest(t, resource.TestCase{
+		PreCheck:                 func() { acctest.AccTestPreCheck(t) },
+		ProtoV5ProviderFactories: acctest.ProtoV5ProviderBetaFactories(t),
+		Steps: []resource.TestStep{
+			{
+				Config: testAccVertexAIModelGardenEnableModel_allRegions(context),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckTypeSetElemAttr(
+						"google_vertex_ai_model_garden_enable_model.enable", "enabled_regions.*", "us-central1"),
+				),
+			},
+		},
+	})
+}
+
+func testAccVertexAIModelGardenEnableModel_allRegions(context map[string]interface{}) string {
+	return acctest.Nprintf(`
+resource "google_vertex_ai_model_garden_enable_model" "enable" {
+  provider             = google-beta
+  project              = "%{project_id}"
+  all_regions          = true
+  publisher_model_name = "publishers/google/models/paligemma@paligemma-224-float32"
+}
+`, context)
+}
+
 {{ end }}
