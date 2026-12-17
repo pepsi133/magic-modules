@@ -10,6 +10,9 @@
 	See the License for the specific language governing permissions and
 	limitations under the License.
 */ -}}
+{{- if not (contains $.ProductMetadata.Compiler "terraformgoogleconversion") }}
+import "errors"
+{{- end }}
 
 // Check to see if a specified value in the config exists and suppress diffs if so. Otherwise run EmptyOrDefaultStringSuppress.
 
@@ -42,5 +45,19 @@ func billingBudgetSpendCapAddedCustomizeDiffFunc(diff tpgresource.TerraformResou
 		return diff.ForceNew("spend_cap")
 	}
 	return nil
+}
+
+// IsBillingBudgetSpendCapLiftPendingError retries the FAILED_PRECONDITION
+// "Spend Cap cannot be modified because it is in state: SPEND_CAP_LIFT_PENDING"
+// that the API returns for a short time after a spend cap lift. Other spend cap
+// refusals share the HTTP code, so it matches on the state name.
+func IsBillingBudgetSpendCapLiftPendingError(err error) (bool, string) {
+	var gerr *googleapi.Error
+	if errors.As(err, &gerr) {
+		if strings.Contains(gerr.Message, "SPEND_CAP_LIFT_PENDING") || strings.Contains(gerr.Body, "SPEND_CAP_LIFT_PENDING") {
+			return true, "Spend cap lift is pending"
+		}
+	}
+	return false, ""
 }
 {{- end }}

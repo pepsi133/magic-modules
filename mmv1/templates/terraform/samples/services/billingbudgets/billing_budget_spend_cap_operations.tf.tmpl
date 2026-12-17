@@ -1,0 +1,79 @@
+# lift_cap lifts an enforced spend cap. Lift in a separate change, then
+# re-arm by setting lift_cap = false together with an amount above the
+# spend of the current period. On create, lift_cap must be false.
+#
+# The check block warns at plan time when the configuration and the cap
+# state need attention (Terraform 1.5 or later). It reads output_state from
+# the refresh: with -refresh=false it can be stale, and on create it is
+# unknown.
+variable "lift_cap" {
+  description = "Set to true in a separate change to lift an enforced spend cap."
+  type        = bool
+  default     = false
+}
+
+resource "google_project" "project" {
+  project_id      = "{{index $.ResourceIdVars "project_id"}}"
+  name            = "{{index $.ResourceIdVars "project_id"}}"
+  org_id          = "{{index $.TestEnvVars "org_id"}}"
+  billing_account = "{{index $.TestEnvVars "billing_acct"}}"
+  deletion_policy = "DELETE"
+}
+
+resource "google_billing_budget" "{{$.PrimaryResourceId}}" {
+  billing_account = google_project.project.billing_account
+  display_name    = "{{index $.ResourceIdVars "display_name"}}"
+
+  budget_filter {
+    projects               = ["projects/${google_project.project.number}"]
+    services               = ["services/C7E2-9256-1C43"] # Gemini Enterprise Agent Platform
+    credit_types_treatment = "EXCLUDE_ALL_CREDITS"
+    calendar_period        = "MONTH"
+  }
+
+  amount {
+    specified_amount {
+      units = "100"
+    }
+  }
+
+  threshold_rules {
+    threshold_percent = 0.5
+    spend_basis       = "CURRENT_SPEND"
+  }
+  threshold_rules {
+    threshold_percent = 0.8
+    spend_basis       = "CURRENT_SPEND"
+  }
+  threshold_rules {
+    threshold_percent = 1.0
+    spend_basis       = "CURRENT_SPEND"
+  }
+
+  all_updates_rule {
+    enable_project_level_recipients = true
+  }
+
+  spend_cap {
+    input_state = var.lift_cap ? "AWAITING_NEXT_PERIOD" : "CONFIGURED"
+  }
+}
+
+locals {
+  cap_state = one(google_billing_budget.{{$.PrimaryResourceId}}.spend_cap[*].output_state)
+}
+
+check "spend_cap_state" {
+  assert {
+    condition     = local.cap_state != "ENFORCED"
+    error_message = "The spend cap is ENFORCED, and changes and destroy are refused. To lift it, set lift_cap = true and apply only that change. If that plan shows no change, state holds an earlier lift: remove the budget from state, import it again and plan again."
+  }
+  assert {
+    condition     = local.cap_state != "AWAITING_NEXT_PERIOD"
+    error_message = "The spend cap is lifted. Change nothing else on this budget. An apply with lift_cap = false arms the cap again, and the service pauses again unless the amount is above the spend of the current period. If the cap was lifted outside this configuration, keep lift_cap = false."
+  }
+  assert {
+    condition     = !var.lift_cap || local.cap_state != "CONFIGURED"
+    error_message = "lift_cap is true, but the spend cap is not enforced. A lift is refused in this state. Set lift_cap = false."
+  }
+}
