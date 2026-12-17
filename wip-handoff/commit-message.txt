@@ -1,0 +1,18 @@
+billingbudgets: keep refused spend_cap updates out of state
+
+Follow-up to #20746.
+
+- post_update_request_failure: on a 4xx the API refused the update, so
+  the resource keeps the prior state (d.Partial(true)). The apply still
+  fails, and the next plan shows the diff again. After a 5xx or a
+  transport error the PATCH may have been applied, so the planned values
+  stay.
+- error_retry_predicates: IsBillingBudgetSpendCapLiftPendingError
+  retries FAILED_PRECONDITION "... SPEND_CAP_LIFT_PENDING", which the API
+  returns for a short time after a lift, until the operation timeout.
+- Docs: the input_state description covers the enforced and lifted
+  states. New sample billing_budget_spend_cap_operations (exclude_test)
+  shows a lift_cap variable and a check block that warns at plan time.
+- Unit tests: refused update (400, 403) keeps the prior input_state and a
+  501 does not; a lift-pending 400 followed by a 200 is retried; a table
+  test for the predicate.
