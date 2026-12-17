@@ -1,0 +1,61 @@
+# REDACTIONS: done when the log was drafted (2026-12-11): PROJECT_A (test project with partner terms accepted), QUOTA_PROJECT (billing/quota project), WORKDIR (local working directory). Re-audited 2026-12-17 (gitleaks, category grep, fixed-string grep against local env/config values): no further change needed. Nothing else in this file was changed.
+# case B2-unserved; vars {"project":"PROJECT_A","billing_project":"QUOTA_PROJECT","model":"publishers/anthropic/models/claude-haiku-4-5","mode":"regions","regions":"[\"us-east5\",\"africa-south1\"]"}; wall 4 s; 2026-12-11T18:32:35.554Z
+Warning: Deprecated flag: -state
+
+Use the "path" attribute within the "local" backend to specify a file for
+state storage
+
+Warning: Provider development overrides are in effect
+
+The following provider development overrides are set in the CLI
+configuration:
+ - hashicorp/google-beta in WORKDIR/bin2
+
+The behavior may therefore not match any released version of the provider and
+applying changes may cause the state to become incompatible with published
+releases.
+
+Terraform used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  + create
+
+Terraform will perform the following actions:
+
+  # google_vertex_ai_model_garden_enable_model.m will be created
+  + resource "google_vertex_ai_model_garden_enable_model" "m" {
+      + enabled_regions      = (known after apply)
+      + enablement_state     = (known after apply)
+      + id                   = (known after apply)
+      + project              = "PROJECT_A"
+      + publisher_endpoint   = (known after apply)
+      + publisher_model_name = "publishers/anthropic/models/claude-haiku-4-5"
+      + region               = (known after apply)
+      + regions              = [
+          + "africa-south1",
+          + "us-east5",
+        ]
+      + unserved_regions     = (known after apply)
+    }
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+
+Changes to Outputs:
+  + result = {
+      + enabled  = (known after apply)
+      + endpoint = (known after apply)
+      + region   = (known after apply)
+      + state    = (known after apply)
+      + unserved = (known after apply)
+    }
+google_vertex_ai_model_garden_enable_model.m: Creating...
+
+Error: Error enabling Model Garden model "publishers/anthropic/models/claude-haiku-4-5": EnableModel failed in 1 of 2 regions:
+  africa-south1: PUBLISHER_MODEL_NOT_FOUND: the region does not serve the model. Remove the region from regions.
+
+The API reported success in 1 region: us-east5. Fix the cause and apply again.
+
+  with google_vertex_ai_model_garden_enable_model.m,
+  on main.tf line 18, in resource "google_vertex_ai_model_garden_enable_model" "m":
+  18: resource "google_vertex_ai_model_garden_enable_model" "m" {
+
+EXIT 1

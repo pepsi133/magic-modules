@@ -1,0 +1,38 @@
+# REDACTIONS: done when the log was drafted (2026-12-11): PROJECT_A (test project with partner terms accepted), QUOTA_PROJECT (billing/quota project), WORKDIR (local working directory). Re-audited 2026-12-17 (gitleaks, category grep, fixed-string grep against local env/config values): no further change needed. Nothing else in this file was changed.
+# case H-regions-allfalse; vars {"project":"PROJECT_A","billing_project":"QUOTA_PROJECT","model":"publishers/anthropic/models/claude-haiku-4-5","mode":"regions_false","regions":"[\"us-east5\",\"europe-west1\"]"}; wall 1 s; 2026-12-11T18:34:30.677Z
+Warning: Deprecated flag: -state
+
+Use the "path" attribute within the "local" backend to specify a file for
+state storage
+
+Warning: Provider development overrides are in effect
+
+The following provider development overrides are set in the CLI
+configuration:
+ - hashicorp/google-beta in WORKDIR/bin2
+
+The behavior may therefore not match any released version of the provider and
+applying changes may cause the state to become incompatible with published
+releases.
+google_vertex_ai_model_garden_enable_model.m: Refreshing state... [id=projects/PROJECT_A/publishers/anthropic/models/claude-haiku-4-5]
+
+No changes. Your infrastructure matches the configuration.
+
+Terraform has compared your real infrastructure against your configuration
+and found no differences, so no changes are needed.
+
+Apply complete! Resources: 0 added, 0 changed, 0 destroyed.
+
+Outputs:
+
+result = {
+  "enabled" = tolist([
+    "europe-west1",
+    "us-east5",
+  ])
+  "endpoint" = "-"
+  "region" = tostring(null)
+  "state" = tostring(null)
+  "unserved" = tolist([])
+}
+EXIT 0

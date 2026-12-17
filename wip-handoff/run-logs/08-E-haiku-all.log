@@ -1,0 +1,74 @@
+# REDACTIONS: done when the log was drafted (2026-12-11): PROJECT_B (test project with no partner terms), WORKDIR (local working directory). Re-audited 2026-12-17 (gitleaks, category grep, fixed-string grep against local env/config values): no further change needed. Nothing else in this file was changed.
+# case E-haiku-all; vars {"project":"PROJECT_B","model":"publishers/anthropic/models/claude-haiku-4-5","mode":"all"}; wall 56 s; 2026-12-11T18:33:33.285Z
+Warning: Deprecated flag: -state
+
+Use the "path" attribute within the "local" backend to specify a file for
+state storage
+
+Warning: Provider development overrides are in effect
+
+The following provider development overrides are set in the CLI
+configuration:
+ - hashicorp/google-beta in WORKDIR/bin2
+
+The behavior may therefore not match any released version of the provider and
+applying changes may cause the state to become incompatible with published
+releases.
+
+Terraform used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  + create
+
+Terraform will perform the following actions:
+
+  # google_vertex_ai_model_garden_enable_model.m will be created
+  + resource "google_vertex_ai_model_garden_enable_model" "m" {
+      + all_regions          = true
+      + enabled_regions      = (known after apply)
+      + enablement_state     = (known after apply)
+      + id                   = (known after apply)
+      + project              = "PROJECT_B"
+      + publisher_endpoint   = (known after apply)
+      + publisher_model_name = "publishers/anthropic/models/claude-haiku-4-5"
+      + region               = (known after apply)
+      + unserved_regions     = (known after apply)
+    }
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+
+Changes to Outputs:
+  + result = {
+      + enabled  = (known after apply)
+      + endpoint = (known after apply)
+      + region   = (known after apply)
+      + state    = (known after apply)
+      + unserved = (known after apply)
+    }
+google_vertex_ai_model_garden_enable_model.m: Creating...
+google_vertex_ai_model_garden_enable_model.m: Still creating... [00m10s elapsed]
+google_vertex_ai_model_garden_enable_model.m: Still creating... [00m20s elapsed]
+google_vertex_ai_model_garden_enable_model.m: Still creating... [00m30s elapsed]
+google_vertex_ai_model_garden_enable_model.m: Still creating... [00m40s elapsed]
+google_vertex_ai_model_garden_enable_model.m: Still creating... [00m50s elapsed]
+
+Error: Error enabling Model Garden model "publishers/anthropic/models/claude-haiku-4-5": EnableModel failed in 10 of 46 regions:
+  asia-northeast1: PUBLISHER_MODEL_NO_ENTITLEMENT: the project has no Marketplace entitlement for the model
+  asia-southeast1: PUBLISHER_MODEL_NO_ENTITLEMENT: the project has no Marketplace entitlement for the model
+  europe-north1: PUBLISHER_MODEL_NO_ENTITLEMENT: the project has no Marketplace entitlement for the model
+  europe-west1: PUBLISHER_MODEL_NO_ENTITLEMENT: the project has no Marketplace entitlement for the model
+  europe-west4: PUBLISHER_MODEL_NO_ENTITLEMENT: the project has no Marketplace entitlement for the model
+  us-central1: PUBLISHER_MODEL_NO_ENTITLEMENT: the project has no Marketplace entitlement for the model
+  us-east1: PUBLISHER_MODEL_NO_ENTITLEMENT: the project has no Marketplace entitlement for the model
+  us-east5: PUBLISHER_MODEL_NO_ENTITLEMENT: the project has no Marketplace entitlement for the model
+  us-south1: PUBLISHER_MODEL_NO_ENTITLEMENT: the project has no Marketplace entitlement for the model
+  us-west4: PUBLISHER_MODEL_NO_ENTITLEMENT: the project has no Marketplace entitlement for the model
+
+The API reported success in no region. Fix the cause and apply again.
+
+The project has no Marketplace entitlement for "publishers/anthropic/models/claude-haiku-4-5". For partner models, accept the model's terms for this project on the model's Model Garden page in the Google Cloud console, or have an agreement, such as a Private Offer, that covers the project. The caller needs the aiplatform.endpoints.create permission.
+
+  with google_vertex_ai_model_garden_enable_model.m,
+  on main.tf line 18, in resource "google_vertex_ai_model_garden_enable_model" "m":
+  18: resource "google_vertex_ai_model_garden_enable_model" "m" {
+
+EXIT 1

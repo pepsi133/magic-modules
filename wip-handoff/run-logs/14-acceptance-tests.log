@@ -1,0 +1,21 @@
+# REDACTIONS: done when the log was drafted (2026-12-11): PROJECT_B (test project with no partner terms). Re-audited 2026-12-17 (gitleaks, category grep, fixed-string grep against local env/config values): no further change needed. Nothing else in this file was changed.
+# TF_ACC=1 GOOGLE_PROJECT=PROJECT_B GOOGLE_REGION=us-central1 GOOGLE_ZONE=us-central1-a go test ./google-beta/services/vertexai/ -run TestAccVertexAIModelGardenEnableModel_ -count=1 -v; 2026-12-11T18:35:29.021Z
+=== RUN   TestAccVertexAIModelGardenEnableModel_basic
+=== PAUSE TestAccVertexAIModelGardenEnableModel_basic
+=== RUN   TestAccVertexAIModelGardenEnableModel_region
+=== PAUSE TestAccVertexAIModelGardenEnableModel_region
+=== RUN   TestAccVertexAIModelGardenEnableModel_regions
+=== PAUSE TestAccVertexAIModelGardenEnableModel_regions
+=== RUN   TestAccVertexAIModelGardenEnableModel_allRegions
+=== PAUSE TestAccVertexAIModelGardenEnableModel_allRegions
+=== CONT  TestAccVertexAIModelGardenEnableModel_basic
+=== CONT  TestAccVertexAIModelGardenEnableModel_regions
+=== CONT  TestAccVertexAIModelGardenEnableModel_region
+=== CONT  TestAccVertexAIModelGardenEnableModel_allRegions
+--- PASS: TestAccVertexAIModelGardenEnableModel_basic (5.37s)
+--- PASS: TestAccVertexAIModelGardenEnableModel_regions (5.44s)
+--- PASS: TestAccVertexAIModelGardenEnableModel_region (5.45s)
+--- PASS: TestAccVertexAIModelGardenEnableModel_allRegions (53.07s)
+PASS
+ok  	github.com/hashicorp/terraform-provider-google-beta/google-beta/services/vertexai	53.124s
+EXIT 0

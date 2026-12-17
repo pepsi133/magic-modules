@@ -1,0 +1,16 @@
+vertexai: add region, regions and all_regions to model_garden_enable_model
+
+EnableModel is a per-region call for partner models, and the resource
+called only the provider region. Add three mutually exclusive arguments:
+region (one region), regions (an explicit set) and all_regions (every
+regional location of the project; regions that do not serve the model
+are recorded as unserved). Add the outputs enabled_regions and
+unserved_regions.
+
+The multi-region modes need a custom create, because the generated create
+resolves one regional URL before pre_create. A state upgrader gives the
+new list outputs a value in states written by earlier versions, because
+the resource has no read and no update.
+
+Explain PUBLISHER_MODEL_NO_ENTITLEMENT and ENABLEMENT_STATE_FAILED in the
+error text, and document per-region enablement for partner models.

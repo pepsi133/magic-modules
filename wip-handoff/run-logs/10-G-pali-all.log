@@ -1,0 +1,83 @@
+# REDACTIONS: done when the log was drafted (2026-12-11): PROJECT_B (test project with no partner terms), WORKDIR (local working directory). Re-audited 2026-12-17 (gitleaks, category grep, fixed-string grep against local env/config values): no further change needed. Nothing else in this file was changed.
+# case G-pali-all; vars {"project":"PROJECT_B","model":"publishers/google/models/paligemma@paligemma-224-float32","mode":"all"}; wall 2 s; 2026-12-11T18:34:26.178Z
+Warning: Deprecated flag: -state
+
+Use the "path" attribute within the "local" backend to specify a file for
+state storage
+
+Warning: Provider development overrides are in effect
+
+The following provider development overrides are set in the CLI
+configuration:
+ - hashicorp/google-beta in WORKDIR/bin2
+
+The behavior may therefore not match any released version of the provider and
+applying changes may cause the state to become incompatible with published
+releases.
+google_vertex_ai_model_garden_enable_model.m: Refreshing state... [id=projects/PROJECT_B/publishers/google/models/paligemma@paligemma-224-float32]
+
+No changes. Your infrastructure matches the configuration.
+
+Terraform has compared your real infrastructure against your configuration
+and found no differences, so no changes are needed.
+
+Apply complete! Resources: 0 added, 0 changed, 0 destroyed.
+
+Outputs:
+
+result = {
+  "enabled" = tolist([
+    "us-central1",
+  ])
+  "endpoint" = "-"
+  "region" = tostring(null)
+  "state" = tostring(null)
+  "unserved" = tolist([
+    "africa-south1",
+    "asia-east1",
+    "asia-east2",
+    "asia-northeast1",
+    "asia-northeast2",
+    "asia-northeast3",
+    "asia-south1",
+    "asia-south2",
+    "asia-southeast1",
+    "asia-southeast2",
+    "asia-southeast3",
+    "australia-southeast1",
+    "australia-southeast2",
+    "europe-central2",
+    "europe-north1",
+    "europe-north2",
+    "europe-southwest1",
+    "europe-west1",
+    "europe-west10",
+    "europe-west12",
+    "europe-west15",
+    "europe-west2",
+    "europe-west3",
+    "europe-west4",
+    "europe-west6",
+    "europe-west8",
+    "europe-west9",
+    "me-central1",
+    "me-central2",
+    "me-west1",
+    "northamerica-northeast1",
+    "northamerica-northeast2",
+    "southamerica-east1",
+    "southamerica-west1",
+    "us-central2",
+    "us-east1",
+    "us-east4",
+    "us-east5",
+    "us-east7",
+    "us-south1",
+    "us-west1",
+    "us-west2",
+    "us-west3",
+    "us-west4",
+    "us-west8",
+  ])
+}
+EXIT 0
